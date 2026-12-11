@@ -1,0 +1,44 @@
+# Dora 1.1 dataflow: Unitree G1 29-DOF MuJoCo sim node <-> ARP Zenoh bridge
+#
+# Prerequisites:
+#   1. Clone official https://github.com/unitreerobotics/unitree_mujoco (read-only asset checkout)
+#   2. Export G1_MUJOCO_SCENE=/path/to/unitree_mujoco/unitree_robots/g1/scene_29dof.xml
+#   3. Run inside a Python env with `unitree-g1-dora-node[sim]` and `arp-sdk` installed:
+#        dora run examples/dataflow-mujoco-zenoh.yml
+#   4. In a second terminal, start ARP's MCP host:
+#        G1_MCP_TOKEN=dev-token mcp-adapter serve --config examples/host.g1.sim.json
+
+nodes:
+  - id: zenoh_bridge
+    path: python
+    args: -m arp_sdk.conformance.zenoh_bridge_node
+    env:
+      ROBOT_ID: unitree-g1-001
+      ZENOH_LISTEN_ENDPOINT: tcp/127.0.0.1:17448
+      ZENOH_BRIDGE_CAPABILITIES_REPUBLISH_S: "0.5"
+      LOG_LEVEL: INFO
+    inputs:
+      cmd_response: unitree_g1/cmd_response
+      capabilities: unitree_g1/capabilities
+      state: unitree_g1/state
+      safety_event: unitree_g1/safety_event
+    outputs:
+      - cmd_request
+
+  - id: unitree_g1
+    path: python
+    args: -m unitree_g1_node
+    env:
+      ROBOT_ID: unitree-g1-001
+      UNITREE_G1_MUJOCO_SIM: "1"
+      HEARTBEAT_TIMEOUT_MS: "1500"
+      STATE_DOWNSAMPLE_HZ: "10"
+      FSM_POLL_HZ: "1"
+      LOG_LEVEL: INFO
+    inputs:
+      cmd_request: zenoh_bridge/cmd_request
+    outputs:
+      - cmd_response
+      - capabilities
+      - state
+      - safety_event

@@ -1,0 +1,61 @@
+# Mode B (DDS) — dora dataflow that drives the G1 low-level rt/lowcmd
+# interface directly. Designed to run alongside unitree_mujoco's Python
+# sim (or the C++ sim) on the same host.
+#
+# Why this exists: the high-level LocoClient (rt/api/sport/request) needs
+# Unitree's proprietary g1_loco_controller binary running in between. The
+# unitree_mujoco sim only subscribes to rt/lowcmd, so high-level Move()
+# commands have no consumer in sim. The lowcmd verbs in v0.2.0 publish
+# directly to rt/lowcmd — sim moves immediately.
+#
+# Prerequisites:
+#   - unitree_mujoco python sim running on the same host with
+#     simulate_python/config.py:
+#       ROBOT = "g1"
+#       DOMAIN_ID = 1
+#       INTERFACE = "lo"
+#   - unitree_sdk2py + cyclonedds installed in your Python venv.
+#
+# Boot:
+#   dora run examples/dataflow-sim-lowlevel.yml
+#
+# Expected: G1 in MuJoCo (1) sits passively for ~1s, (2) interpolates to
+# zero posture over 3s (Stage 1 of Unitree's low-level example), (3)
+# oscillates ankles in PR mode for 1s, then in AB mode indefinitely.
+# Ctrl-C to stop.
+
+nodes:
+  - id: unitree_g1
+    path: ../unitree_g1_node/__main__.py
+    env:
+      ROBOT_ID: "unitree-g1-001"
+      HEARTBEAT_TIMEOUT_MS: "1000"
+      # DDS — MUST match simulate_python/config.py
+      DDS_DOMAIN_ID: "1"
+      DDS_NETWORK_INTERFACE: "lo"
+      STATE_DOWNSAMPLE_HZ: "50"
+      FSM_POLL_HZ: "5"
+      UNITREE_G1_DISABLE_DDS: "0"   # real DDS — talk to the sim
+      LOG_LEVEL: "INFO"
+    inputs:
+      cmd_request: lowlevel_demo/cmd_request
+    outputs:
+      - cmd_response
+      - capabilities
+      - state
+      - safety_event
+
+  - id: lowlevel_demo
+    path: lowlevel_demo.py
+    inputs:
+      tick: dora/timer/secs/1
+    outputs:
+      - cmd_request
+
+  - id: printer
+    path: printer.py
+    inputs:
+      cmd_response: unitree_g1/cmd_response
+      capabilities: unitree_g1/capabilities
+      state:        unitree_g1/state
+      safety_event: unitree_g1/safety_event

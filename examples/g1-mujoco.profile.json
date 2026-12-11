@@ -1,0 +1,16 @@
+{
+  "schema": "vendor-spec/1",
+  "robot_id": "unitree-g1-001",
+  "vendor": "unitree",
+  "model": "g1",
+  "simulation": true,
+  "endpoint": {
+    "transport": "zenoh",
+    "connect_to": ["tcp/127.0.0.1:17448"],
+    "key_prefix": "robot/unitree-g1-001"
+  },
+  "heartbeat_interval_s": 0.3,
+  "heartbeat_timeout_s": 1.5,
+  "call_timeout_s": 5.0,
+  "max_safety_tier": "safe_motion"
+}

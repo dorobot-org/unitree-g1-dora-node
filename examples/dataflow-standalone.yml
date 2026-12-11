@@ -1,0 +1,51 @@
+# Mode B example: minimal dora dataflow running unitree-g1-dora-node standalone.
+#
+# Boot:
+#   cd references/unitree-g1-dora-node
+#   dora up
+#   dora start examples/dataflow-standalone.yml --attach
+#
+# NOTE: This dataflow uses the production main() entrypoint, which expects
+# unitree_sdk2_python on PYTHONPATH. The UNITREE_G1_DISABLE_DDS=1 env var
+# below lets the dataflow boot offline (capabilities + heartbeat + dedup
+# work; loco/fsm/motion_switcher verbs return VENDOR_UNREACHABLE because
+# no LocoClient is wired). To exercise motion verbs, drop the env var and
+# ensure the companion PC has DDS connectivity to a real G1.
+#
+# Path style follows examples/dora/hello-world/dataflow.yml — `path:` keys
+# are resolved relative to the YAML file (so `../unitree_g1_node/__main__.py`
+# works from a source checkout; `pip install`-only users need to switch
+# to a `dora` entrypoint script — see README).
+
+nodes:
+  - id: unitree_g1
+    path: ../unitree_g1_node/__main__.py
+    env:
+      ROBOT_ID: "unitree-g1-001"
+      HEARTBEAT_TIMEOUT_MS: "500"
+      DDS_DOMAIN_ID: "0"
+      STATE_DOWNSAMPLE_HZ: "50"
+      FSM_POLL_HZ: "5"
+      UNITREE_G1_DISABLE_DDS: "1"
+    inputs:
+      cmd_request: cmd_driver/cmd_request
+    outputs:
+      - cmd_response
+      - capabilities
+      - state
+      - safety_event
+
+  - id: cmd_driver
+    path: cmd_driver.py
+    inputs:
+      tick: dora/timer/secs/2
+    outputs:
+      - cmd_request
+
+  - id: printer
+    path: printer.py
+    inputs:
+      cmd_response: unitree_g1/cmd_response
+      capabilities: unitree_g1/capabilities
+      state:        unitree_g1/state
+      safety_event: unitree_g1/safety_event

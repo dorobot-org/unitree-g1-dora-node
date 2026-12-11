@@ -1,0 +1,31 @@
+[project]
+name = "unitree-g1-dora-node"
+version = "0.2.2"
+description = "Unitree G1 vendor adapter — dora-rs node conforming to SPEC-VENDOR-NODE-V1"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = [
+    "dora-rs>=1.0.1,<1.2",
+    "pydantic>=2",
+    "pyarrow>=14",
+]
+
+[project.optional-dependencies]
+sim = [
+    "mujoco>=3.0",
+]
+
+[project.scripts]
+unitree-g1-dora-node = "unitree_g1_node.__main__:main"
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["unitree_g1_node*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

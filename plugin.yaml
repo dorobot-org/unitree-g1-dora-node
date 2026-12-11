@@ -1,0 +1,20 @@
+id: unitree-g1
+version: 0.2.2
+class_path: unitree_g1_node.node:UnitreeG1Node
+spec_version: "1.1.0"
+vendor: unitree
+model: g1
+inputs:
+  - cmd_request
+outputs:
+  - cmd_response
+  - capabilities
+  - state
+  - safety_event
+config:
+  heartbeat_timeout_ms: 500
+  dds_domain_id: 0
+  dds_network_interface: ""
+  state_downsample_hz: 50
+  fsm_poll_hz: 5
+restart_policy: on-failure
