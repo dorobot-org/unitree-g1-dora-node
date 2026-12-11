@@ -1,0 +1,224 @@
+name: Release (Linux AMD64 & ARM64)
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.11"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  # ── 0. Fail fast if tag does not match pyproject.toml [project].version ───
+  check-version:
+    name: Verify tag matches pyproject.toml version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      pkg_name: ${{ steps.meta.outputs.pkg_name }}
+      dist_name: ${{ steps.meta.outputs.dist_name }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Compare tag with pyproject.toml version
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+          from pathlib import Path
+
+          if os.environ.get("GITHUB_REF_TYPE") != "tag":
+              sys.exit(f"::error::run this workflow against a release tag; got {os.environ.get('GITHUB_REF_TYPE')!r} {os.environ.get('GITHUB_REF_NAME')!r}")
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          tag_version = tag.removeprefix("v")
+          meta = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          pkg_name = meta["name"]
+          pkg_version = meta["version"]
+          if tag_version != pkg_version:
+              sys.exit(f"::error::tag {tag} does not match pyproject.toml version ({pkg_version})")
+
+          dist_name = re.sub(r"[-_.]+", "_", pkg_name)
+          is_prerelease = "true" if ("-" in tag_version or re.search(r"(a|b|rc)\d+$", tag_version)) else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"version={pkg_version}\n")
+              fh.write(f"pkg_name={pkg_name}\n")
+              fh.write(f"dist_name={dist_name}\n")
+              fh.write(f"is_prerelease={is_prerelease}\n")
+          print(f"Verified {pkg_name} v{pkg_version} (dist={dist_name}, prerelease={is_prerelease})")
+          PY
+
+  # ── 1. Build universal Python wheel & sdist ───────────────────────────────
+  dist:
+    name: Build Python wheel and sdist
+    needs: check-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist
+          ls -lh dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-dist
+          path: dist/*
+
+  # ── 2. Verify wheel & build offline deployment bundle on AMD64 & ARM64 ────
+  package-platform:
+    name: Verify & bundle (${{ matrix.target }})
+    needs: [check-version, dist]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-latest, arch: x86_64 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, arch: aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: dist/
+      - name: Verify wheel installation and offline unit tests on ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          uname -m
+          python -m venv "${RUNNER_TEMP}/test-venv"
+          "${RUNNER_TEMP}/test-venv/bin/python" -m pip install --upgrade pip pytest
+          "${RUNNER_TEMP}/test-venv/bin/python" -m pip install dist/*.whl
+          "${RUNNER_TEMP}/test-venv/bin/pytest" tests/ -v
+      - name: Build offline wheelhouse & robot deployment tarball (${{ matrix.target }})
+        run: |
+          set -euo pipefail
+          VER="${{ needs.check-version.outputs.version }}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          PKG="${REPO_NAME}-${VER}-${{ matrix.target }}"
+          STAGE="artifacts/${PKG}"
+          mkdir -p "${STAGE}/wheels"
+          python -m pip wheel --prefer-binary --wheel-dir "${STAGE}/wheels" dist/*.whl
+          for item in LICENSE README.md plugin.yaml examples; do
+            if [ -e "$item" ]; then
+              cp -a "$item" "${STAGE}/"
+            fi
+          done
+          python3 - <<PY
+          import json, platform
+          from datetime import datetime, timezone
+          from pathlib import Path
+          wheels = sorted(p.name for p in Path("${STAGE}/wheels").glob("*.whl"))
+          info = {
+              "package": "${{ needs.check-version.outputs.pkg_name }}",
+              "version": "${VER}",
+              "target": "${{ matrix.target }}",
+              "arch": platform.machine(),
+              "python": platform.python_version(),
+              "git_sha": "${GITHUB_SHA}",
+              "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+              "offline_tests_passed": True,
+              "wheels": wheels,
+          }
+          Path("${STAGE}/platform-manifest.json").write_text(json.dumps(info, indent=2) + "\n")
+          PY
+          tar czf "artifacts/${PKG}.tar.gz" -C artifacts "${PKG}"
+          ls -lh "artifacts/${PKG}.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bundle-${{ matrix.target }}
+          path: artifacts/*.tar.gz
+
+  # ── 3. Publish GitHub Release with SHA256SUMS.txt ─────────────────────────
+  github-release:
+    name: Create GitHub Release
+    needs: [check-version, dist, package-platform]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+          path: release-assets/
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+      - name: Build release notes
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          VER="${{ needs.check-version.outputs.version }}"
+          DIST="${{ needs.check-version.outputs.dist_name }}"
+          cat > release-notes.md <<EOF
+          ## ${REPO_NAME} v${VER}
+
+          Linux **AMD64 (\`x86_64\`)** and **ARM64 (\`aarch64\`)** verified release for \`${REPO_NAME}\`.
+
+          ### Assets
+          - \`${REPO_NAME}-${VER}-x86_64-unknown-linux-gnu.tar.gz\` — Offline Linux AMD64 deployment bundle (self-contained Python 3.11 wheelhouse, \`plugin.yaml\`, \`examples/\`, and platform verification manifest)
+          - \`${REPO_NAME}-${VER}-aarch64-unknown-linux-gnu.tar.gz\` — Offline Linux ARM64 deployment bundle (Jetson Orin / RK3576 / ARM64 wheelhouse, \`plugin.yaml\`, \`examples/\`, and platform verification manifest)
+          - \`${DIST}-${VER}-py3-none-any.whl\` — Universal Python wheel
+          - \`${DIST}-${VER}.tar.gz\` — Python source distribution (\`sdist\`)
+          - \`SHA256SUMS.txt\` — SHA-256 checksums for all release assets
+
+          ### Offline Install (AMD64 or ARM64)
+          \`\`\`bash
+          tar xzf ${REPO_NAME}-${VER}-\$(uname -m)-unknown-linux-gnu.tar.gz
+          pip install --no-index --find-links ${REPO_NAME}-${VER}-\$(uname -m)-unknown-linux-gnu/wheels ${REPO_NAME}
+          \`\`\`
+          EOF
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "${{ github.event.repository.name }} ${{ github.ref_name }}"
+          body_path: release-notes.md
+          prerelease: ${{ needs.check-version.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.check-version.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          files: release-assets/*
+
+  # ── 4. Fail loudly if any AMD64/ARM64 asset is missing ────────────────────
+  verify-release:
+    name: Verify release completeness
+    needs: [check-version, github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          VER="${{ needs.check-version.outputs.version }}"
+          DIST="${{ needs.check-version.outputs.dist_name }}"
+          ASSETS=$(gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          echo "$ASSETS"
+          for expected in \
+            "${DIST}-${VER}-py3-none-any.whl" \
+            "${DIST}-${VER}.tar.gz" \
+            "${REPO_NAME}-${VER}-x86_64-unknown-linux-gnu.tar.gz" \
+            "${REPO_NAME}-${VER}-aarch64-unknown-linux-gnu.tar.gz" \
+            "SHA256SUMS.txt"; do
+            if ! grep -Fxq "$expected" <<< "$ASSETS"; then
+              echo "::error::Missing expected release asset: $expected"
+              exit 1
+            fi
+          done
+          echo "All 5 AMD64/ARM64 release assets verified!"
