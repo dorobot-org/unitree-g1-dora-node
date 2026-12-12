@@ -1,10 +1,20 @@
 """G1 stream backends. Arm overlay and simulation lowcmd are separate paths."""
 
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from ._lowcmd import DEFAULT_KD, DEFAULT_KP, STAND_READY_POSE
 from .g1_23dof_dex1 import BODY_MOTOR_INDICES
+
+
+@dataclass(frozen=True)
+class StreamingState:
+    joints: np.ndarray
+    imu: tuple[float, ...]
+    capture_monotonic_ns: int
+    capture_utc_ns: int
 
 
 class ArmSdkDex1Controller:
@@ -23,20 +33,28 @@ class ArmSdkDex1Controller:
             raise RuntimeError(f"{mode} needs live joint and gripper feedback")
         if self._backend is not backend:
             self._backend = backend
-            self._command = state[0].copy()
+            self._command = None
             self._started_ns = now_ns
-        return state[0]
 
     def telemetry(self):
         backend = self._backend or self._backends["arm_sdk"] or self._backends["lowcmd_sim"]
         return None if backend is None else backend.read()
 
     def apply(self, command, now_ns):
+        if self._command is None:
+            self._started_ns = now_ns
         self._command = command.copy()
         self.tick(now_ns)
 
+    @property
+    def holding(self):
+        return self._command is not None
+
+    def guard_reference(self, measured):
+        return self._command if self.holding else measured
+
     def tick(self, now_ns):
-        if self._backend is not None:
+        if self._backend is not None and self.holding:
             weight = (
                 min(1.0, max(0.01, (now_ns - self._started_ns) / 500_000_000))
                 if self._backend.ramp_weight else 1.0
@@ -45,11 +63,12 @@ class ArmSdkDex1Controller:
 
     def stop(self):
         backend, self._backend = self._backend, None
-        if backend is not None:
-            backend.write(self._command, 0.0)
+        command, self._command = self._command, None
+        if backend is not None and command is not None:
+            backend.write(command, 0.0)
 
 
-def _read_state(lowstate, grippers):
+def _read_state(lowstate, grippers, capture_monotonic_ns, capture_utc_ns):
     if lowstate is None or grippers is None:
         return None
     motors = lowstate.motor_state
@@ -60,7 +79,7 @@ def _read_state(lowstate, grippers):
         return None
     imu = lowstate.imu_state
     readings = (*imu.quaternion, *imu.gyroscope, *imu.accelerometer)
-    return joints, readings
+    return StreamingState(joints, readings, capture_monotonic_ns, capture_utc_ns)
 
 
 class LowCmdSimBackend:
@@ -72,7 +91,12 @@ class LowCmdSimBackend:
         self._sim = sim
 
     def read(self):
-        return _read_state(self._sim.lowstate_sub.latest(), self._sim.dex1_position())
+        state = self._sim.lowstate_sub.latest()
+        if state is None:
+            return None
+        return _read_state(
+            state, self._sim.dex1_position(), state.capture_monotonic_ns, state.capture_utc_ns,
+        )
 
     def write(self, pose, weight):
         from ._offline_sdk import FakeLowCmd
@@ -100,6 +124,7 @@ class DdsArmSdkBackend:
 
     ramp_weight = True
     _DEX1_OPEN_RAD = 5.4
+    _DEX1_STEP_RAD = 0.18
     _WEIGHT_INDEX = 29
 
     def __init__(self, lowstate_sub):
@@ -125,20 +150,40 @@ class DdsArmSdkBackend:
             pub.Init()
             sub = LowStateSubscriber()
             sub.attach(ChannelSubscriber(f"rt/dex1/{side}/state", MotorStates_))
-            msg = MotorCmds_()
-            msg.cmds = [unitree_go_msg_dds__MotorCmd_()]
+            msg = MotorCmds_(cmds=[unitree_go_msg_dds__MotorCmd_()])
             msg.cmds[0].kp = 5.0
             msg.cmds[0].kd = 0.05
             self._grippers.append((pub, sub, msg))
 
-    def read(self):
-        states = [sub.latest(max_age_ns=100_000_000) for _, sub, _ in self._grippers]
-        if any(state is None or not state.states for state in states):
+    @staticmethod
+    def _gripper_position(sub):
+        message = sub.latest(max_age_ns=100_000_000)
+        if message is None or not message.states or not np.isfinite(message.states[0].q):
             return None
-        grippers = [np.clip(1.0 - state.states[0].q / self._DEX1_OPEN_RAD, 0.0, 1.0) for state in states]
-        return _read_state(self._body.latest(max_age_ns=100_000_000), grippers)
+        return message.states[0].q
+
+    def read(self):
+        positions = [self._gripper_position(sub) for _, sub, _ in self._grippers]
+        if any(position is None for position in positions):
+            return None
+        grippers = np.clip(1.0 - np.array(positions) / self._DEX1_OPEN_RAD, 0.0, 1.0)
+        body = self._body.latest_sample(max_age_ns=100_000_000)
+        if body is None:
+            return None
+        state, monotonic_ns, utc_ns = body
+        return _read_state(state, grippers, monotonic_ns, utc_ns)
 
     def write(self, pose, weight):
+        if weight:
+            self._write_arm(pose, weight)
+            self._write_grippers(pose[23:])
+        else:
+            try:
+                self._write_arm(pose, 0.0)
+            finally:
+                self._write_grippers(None)
+
+    def _write_arm(self, pose, weight):
         cmd = self._make_arm_cmd()
         body = self._body.latest()
         cmd.mode_machine = int(body.mode_machine) if body is not None else 0
@@ -149,8 +194,27 @@ class DdsArmSdkBackend:
         cmd.crc = self._crc.Crc(cmd)
         if self._arm.Write(cmd) is False:
             raise RuntimeError("rt/arm_sdk publish failed")
-        if weight:
-            for (pub, _, msg), position in zip(self._grippers, pose[23:]):
-                msg.cmds[0].q = (1.0 - float(position)) * self._DEX1_OPEN_RAD
+
+    def _write_grippers(self, targets):
+        error = None
+        for index, (pub, sub, msg) in enumerate(self._grippers):
+            measured = self._gripper_position(sub)
+            motor = msg.cmds[0]
+            motor.kp = 0.0 if measured is None else 5.0
+            if measured is None:
+                # With no position feedback, cancel position torque.
+                motor.q = 0.0
+            elif targets is None:
+                # Replace any in-flight closing command with the measured pose.
+                motor.q = float(measured)
+            else:
+                desired = (1.0 - float(targets[index])) * self._DEX1_OPEN_RAD
+                step = np.clip(desired - measured, -self._DEX1_STEP_RAD, self._DEX1_STEP_RAD)
+                motor.q = float(measured + step)
+            try:
                 if pub.Write(msg) is False:
                     raise RuntimeError("Dex1-1 command publish failed")
+            except (RuntimeError, OSError) as exc:
+                error = exc
+        if error is not None:
+            raise error

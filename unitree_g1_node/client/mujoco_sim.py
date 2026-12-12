@@ -59,6 +59,8 @@ class _SimMotorState:
 class _SimLowState:
     mode_machine: int = 1
     tick: int = 0
+    capture_monotonic_ns: int = 0
+    capture_utc_ns: int = 0
     imu_state: _SimImuState = field(default_factory=_SimImuState)
     motor_state: List[_SimMotorState] = field(
         default_factory=lambda: [_SimMotorState() for _ in range(G1_NUM_MOTOR)]
@@ -505,6 +507,8 @@ class MujocoG1Sim(AbstractContextManager):
         self._latest_state = _SimLowState(
             mode_machine=1,
             tick=self._step_count,
+            capture_monotonic_ns=time.monotonic_ns(),
+            capture_utc_ns=time.time_ns(),
             imu_state=_SimImuState(
                 accelerometer=[0.0, 0.0, 9.81],
                 gyroscope=[0.0, 0.0, round(self._cmd_vel["vyaw"], 4)],

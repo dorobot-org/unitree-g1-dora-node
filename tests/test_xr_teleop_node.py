@@ -124,7 +124,7 @@ def test_keyboard_maps_arm_and_gripper_keys():
     source.feed("c")
     second = source.sample(1, 1)
     assert second.action[13] != first.action[13]
-    assert second.gesture.name == "PINCH"
+    assert second.gestures[0].name == "PINCH"
 
 
 def test_webxr_requires_fresh_head_and_both_wrist_poses():
@@ -134,3 +134,32 @@ def test_webxr_requires_fresh_head_and_both_wrist_poses():
     assert source.sample(110_000_100, 110_000_100).tracking_state == "LOST"
     matrices[1] = 0
     assert source.sample(100, 100).tracking_state == "DEGRADED"
+
+
+def test_left_open_hand_does_not_hide_right_pinch():
+    from unitree_g1_node.xr_teleop.gestures import recognize_hands
+
+    hands = np.zeros((2, 25, 3))
+    hands[0, [5, 10, 15, 20]] = [[-0.03, 0.05, 0], [-0.01, 0.05, 0], [0.01, 0.05, 0], [0.03, 0.05, 0]]
+    hands[0, [9, 14, 19, 24]] = hands[0, [5, 10, 15, 20]] + [0, 0.07, 0]
+    gestures = recognize_hands(hands, [False, True], np.eye(3))
+    assert {(event.name, event.hand) for event in gestures} == {("OPEN_PALM", "left"), ("PINCH", "right")}
+
+
+def test_recorded_stop_survives_skipped_frame_and_lost_tracking(tmp_path):
+    path = tmp_path / "stop.jsonl"
+    reference = MockXrSource().sample(0, 0)
+    rows = [{
+        "capture_monotonic_ns": 20_000_000 * index,
+        "tracking_state": "LOST" if index == 2 else "OK",
+        "action_joint": reference.action.tolist(),
+        "xr_pose_keypoints": reference.poses.flatten().tolist(),
+    } for index in range(3)]
+    rows[1]["gesture"] = {"name": "BOTH_PALMS_STOP"}
+    path.write_text("\n".join(json.dumps(row) for row in rows))
+    node = XrTeleopNode(RecordedXrSource(path))
+    out = Output()
+    node.tick(out, now_ns=100_000_000, utc_ns=200_000_000)
+    node.tick(out, now_ns=150_000_000, utc_ns=250_000_000)
+    assert out.payload("xr_gesture")["capture_monotonic_ns"] == 120_000_000
+    assert out.payload("tracking_status")["safety_state"] == "ESTOPPED"

@@ -11,6 +11,7 @@ class Gesture:
     hand: str = "right"
     confidence: float = 1.0
     direction: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    capture_monotonic_ns: int | None = None
 
 
 class GestureMapper:
@@ -64,13 +65,14 @@ def recognize_hands(positions, pinches, head_rotation):
         observations.append((open_palm, facing_out and raised, pointing, direction))
 
     if all(palm and stop_pose for palm, stop_pose, _, _ in observations):
-        return Gesture("BOTH_PALMS_STOP")
+        return (Gesture("BOTH_PALMS_STOP"),)
+    gestures = []
     for index, (open_palm, _, pointing, direction) in enumerate(observations):
         hand = ("left", "right")[index]
         if pinches[index]:
-            return Gesture("PINCH", hand)
-        if pointing and np.linalg.norm(direction) > 1e-6:
-            return Gesture("POINT_NAV", hand, direction=tuple(direction / np.linalg.norm(direction)))
-        if open_palm:
-            return Gesture("OPEN_PALM", hand)
-    return None
+            gestures.append(Gesture("PINCH", hand))
+        elif pointing and np.linalg.norm(direction) > 1e-6:
+            gestures.append(Gesture("POINT_NAV", hand, direction=tuple(direction / np.linalg.norm(direction))))
+        elif open_palm:
+            gestures.append(Gesture("OPEN_PALM", hand))
+    return tuple(gestures)

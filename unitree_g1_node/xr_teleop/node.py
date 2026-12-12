@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ import pyarrow as pa
 
 from ..g1_23dof_dex1 import DEFAULT_WORKSPACE_BOUNDS, _JOINT_MAX, _JOINT_MIN, _wrist_frames
 from .calibration import XrCalibration, quaternion_matrix
-from .gestures import Gesture, GestureMapper
+from .gestures import GestureMapper
 from .sources import (
     KeyboardXrSource,
     MockXrSource,
@@ -77,7 +78,7 @@ class XrTeleopNode:
         )
         self._pending_calibration = False
         self._estopped = False
-        self._last_gesture = None
+        self._last_gestures = set()
         self._gripper_targets = {}
         self._mapper = GestureMapper()
         self._retargeter = _WristRetargeter()
@@ -108,14 +109,21 @@ class XrTeleopNode:
         tracking = frame.tracking_state
         raw_poses = np.asarray(frame.poses, dtype=np.float32).flatten()
         keypoints = calibration.transform(frame.poses) if calibration else raw_poses
-        gesture = frame.gesture if tracking == "OK" else None
-        gesture_key = (gesture.name, gesture.hand) if gesture else None
-        if gesture and gesture_key != self._last_gesture:
+        gesture_keys = set()
+        for gesture in frame.gestures:
+            if tracking != "OK" and gesture.name != "BOTH_PALMS_STOP":
+                continue
+            key = (gesture.name, gesture.hand)
+            gesture_keys.add(key)
+            if key in self._last_gestures and gesture.capture_monotonic_ns is None:
+                continue
             if gesture.name == "POINT_NAV" and calibration:
                 direction = calibration.T_g1_from_xr[:3, :3] @ gesture.direction
-                gesture = Gesture(gesture.name, gesture.hand, gesture.confidence, tuple(direction))
+                gesture = replace(gesture, direction=tuple(direction))
+            capture = gesture.capture_monotonic_ns
             event = self._mapper.map(
-                gesture, source_id=self.source.source_id, capture_monotonic_ns=frame.capture_monotonic_ns,
+                gesture, source_id=self.source.source_id,
+                capture_monotonic_ns=frame.capture_monotonic_ns if capture is None else capture,
             )
             if event["target_type"] == "stop":
                 self._estopped = True
@@ -123,7 +131,7 @@ class XrTeleopNode:
                 payload = event["target_payload"]
                 self._gripper_targets[23 if payload["hand"] == "left" else 24] = payload["position"]
             self._send(node, "xr_gesture", pa.array([json.dumps(event)]))
-        self._last_gesture = gesture_key
+        self._last_gestures = gesture_keys
 
         if self._estopped:
             tracking, safety_state = "LOST", "ESTOPPED"

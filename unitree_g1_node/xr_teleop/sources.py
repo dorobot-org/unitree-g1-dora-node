@@ -1,6 +1,6 @@
 """Pluggable XR producers with explicit capture time and tracking quality."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from typing import Protocol
@@ -26,7 +26,7 @@ class XrFrame:
     tracking_state: str
     capture_monotonic_ns: int
     capture_utc_ns: int
-    gesture: Gesture | None = None
+    gestures: tuple[Gesture, ...] = ()
 
 
 class XrSource(Protocol):
@@ -58,7 +58,7 @@ class MockXrSource:
         if self._scenario == "gesture" and self._tick < 4:
             gesture = Gesture(("PINCH", "OPEN_PALM", "POINT_NAV", "BOTH_PALMS_STOP")[self._tick], "left")
         self._tick += 1
-        return XrFrame(action, poses, tracking, now_ns, utc_ns, gesture)
+        return XrFrame(action, poses, tracking, now_ns, utc_ns, (gesture,) if gesture else ())
 
     def close(self):
         pass
@@ -89,7 +89,7 @@ class KeyboardXrSource:
         gesture, self._gesture = self._gesture, None
         poses = _NEUTRAL_POSES.copy()
         poses[1:, :3] = _wrist_positions(self._action)
-        return XrFrame(self._action.copy(), poses, "OK", now_ns, utc_ns, gesture)
+        return XrFrame(self._action.copy(), poses, "OK", now_ns, utc_ns, (gesture,) if gesture else ())
 
     def close(self):
         pass
@@ -129,20 +129,17 @@ class RecordedXrSource:
     def sample(self, now_ns, utc_ns):
         if self._start_ns is None:
             self._start_ns = now_ns - self._frames[0][0]
-        cursor_before = self._cursor
-        stop_gesture = None
+        gestures = []
         while self._cursor + 1 < len(self._frames) and self._start_ns + self._frames[self._cursor + 1][0] <= now_ns:
             self._cursor += 1
-            gesture = self._frames[self._cursor][4]
-            if gesture is not None and gesture.name == "BOTH_PALMS_STOP":
-                stop_gesture = gesture
-        stamp, action, poses, tracking, gesture = self._frames[self._cursor]
+            stamp, _, _, _, gesture = self._frames[self._cursor]
+            if gesture is not None:
+                gestures.append(replace(gesture, capture_monotonic_ns=self._start_ns + stamp))
+        stamp, action, poses, tracking, _ = self._frames[self._cursor]
         capture = stamp + self._start_ns
         if self._cursor == len(self._frames) - 1 and now_ns - capture >= 20_000_000:
             tracking = "LOST"
-        if self._cursor == cursor_before:
-            gesture = None
-        return XrFrame(action, poses, tracking, capture, utc_ns - (now_ns - capture), stop_gesture or gesture)
+        return XrFrame(action, poses, tracking, capture, utc_ns - (now_ns - capture), tuple(gestures))
 
     def close(self):
         pass
@@ -162,7 +159,7 @@ class UnitreeXrTeleoperateSource:
     def sample(self, now_ns, utc_ns):
         head_ns, wrists_ns, matrices, hands = self._reader()
         stamp = min(head_ns, wrists_ns)
-        gesture = None
+        gestures = ()
         if not stamp or now_ns - stamp > 100_000_000:
             tracking = "LOST"
         elif not all(valid_pose_matrix(matrix) for matrix in matrices):
@@ -173,8 +170,8 @@ class UnitreeXrTeleoperateSource:
                 [*matrix[:3, 3], *matrix_quaternion(matrix[:3, :3])] for matrix in matrices
             ])
             if hands is not None:
-                gesture = recognize_hands(*hands, matrices[0, :3, :3])
-        return XrFrame(None, self._poses, tracking, stamp, utc_ns - (now_ns - stamp), gesture)
+                gestures = recognize_hands(*hands, matrices[0, :3, :3])
+        return XrFrame(None, self._poses, tracking, stamp, utc_ns - (now_ns - stamp), gestures)
 
     def close(self):
         if self._server is not None:

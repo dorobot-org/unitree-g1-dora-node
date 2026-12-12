@@ -373,6 +373,7 @@ def build_dora_transport(target: str):
         vendor_node_main_path=g1_main,
         vendor_env=vendor_env,
         control_socket_path=control_socket_path,
+        python_executable=sys.executable,
         out_path=os.path.join(sock_dir, "dataflow.yml"),
     )
 
@@ -512,6 +513,7 @@ def build_zenoh_transport(target: str):
         vendor_env=vendor_env,
         robot_id=target,
         harness_listen_endpoint=harness_endpoint,
+        python_executable=sys.executable,
         out_path=os.path.join(workdir, "dataflow.yml"),
     )
 

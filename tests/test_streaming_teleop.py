@@ -6,6 +6,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from unitree_g1_node._arm_sdk import StreamingState
 from unitree_g1_node.client.mujoco_sim import MujocoG1Sim
 from unitree_g1_node.g1_23dof_dex1 import BODY_MOTOR_INDICES, JOINT_NAMES_25
 
@@ -33,7 +34,11 @@ class StreamBackend:
         self.pose = np.zeros(25, dtype=np.float32)
 
     def read(self):
-        return self.pose.copy(), (1, 0, 0, 0, 0, 0, 0, 0, 0, 9.81)
+        return StreamingState(
+            self.pose.copy(), (1, 0, 0, 0, 0, 0, 0, 0, 0, 9.81),
+            getattr(self, "capture_ns", time.monotonic_ns()),
+            getattr(self, "capture_utc_ns", time.time_ns()),
+        )
 
     def write(self, pose, weight):
         self.writes.append((pose.copy(), weight))
@@ -178,3 +183,81 @@ def test_legacy_dataflow_with_backend_retains_original_capabilities(setup):
         assert not verb(robot, out, "vendor.unitree.g1.teleop.enable", mode="arm_sdk")["ok"]
     finally:
         robot.stop()
+
+
+@pytest.mark.parametrize("arm_accepts_stop", [True, False])
+def test_hardware_estop_replaces_both_gripper_targets_even_if_arm_write_fails(arm_accepts_stop):
+    from types import SimpleNamespace
+
+    from unitree_g1_node._arm_sdk import ArmSdkDex1Controller, DdsArmSdkBackend
+    from unitree_g1_node._offline_sdk import FakeLowCmd
+
+    backend = object.__new__(DdsArmSdkBackend)
+    backend._make_arm_cmd = lambda: FakeLowCmd(motor_cmd=FakeLowCmd().motor_cmd + [SimpleNamespace(q=0.0)])
+    backend._body = SimpleNamespace(latest=lambda: SimpleNamespace(mode_machine=1))
+    backend._crc = SimpleNamespace(Crc=lambda cmd: 0)
+    backend._arm = SimpleNamespace(Write=lambda cmd: arm_accepts_stop)
+    backend._grippers = []
+    gripper_writes = [[], []]
+    for measured, writes in zip([4.5, 2.3], gripper_writes):
+        pub = SimpleNamespace(Write=lambda msg, writes=writes: writes.append(msg.cmds[0].q))
+        sub = SimpleNamespace(
+            latest=lambda measured=measured, **kwargs: SimpleNamespace(states=[SimpleNamespace(q=measured)]),
+        )
+        msg = SimpleNamespace(cmds=[SimpleNamespace(q=0.0, kp=5.0)])
+        backend._grippers.append((pub, sub, msg))
+    controller = ArmSdkDex1Controller(arm_sdk=backend)
+    controller._backend = backend
+    controller._command = np.ones(25, dtype=np.float32)
+    if arm_accepts_stop:
+        controller.stop()
+    else:
+        with pytest.raises(RuntimeError, match="arm_sdk"):
+            controller.stop()
+    assert gripper_writes == [[4.5], [2.3]]
+
+
+def test_enable_without_guarded_frame_never_writes_to_actuators(setup):
+    robot, out, arm, _ = setup
+    verb(robot, out, "vendor.unitree.g1.loco.stand_up")
+    verb(robot, out, "vendor.unitree.g1.teleop.enable", mode="arm_sdk")
+    robot.tick_teleop_once(out, now_ns=time.monotonic_ns() + 200_000_000)
+    assert not arm.writes
+    assert out.payload("tracking_status")["safety_state"] == "FROZEN_TIMEOUT"
+
+
+def test_burst_coalesces_actuator_steps_and_duplicate_lost_freezes(setup, monkeypatch):
+    robot, out, arm, _ = setup
+    base = time.monotonic_ns()
+    wall = time.time_ns()
+    elapsed = 0
+    monkeypatch.setattr(time, "monotonic_ns", lambda: base + elapsed)
+    monkeypatch.setattr(time, "time_ns", lambda: wall + elapsed)
+    verb(robot, out, "vendor.unitree.g1.loco.stand_up")
+    verb(robot, out, "vendor.unitree.g1.teleop.enable", mode="arm_sdk")
+    elapsed = 20_000_000
+    action(robot, out)
+    first = arm.writes[-1][0][13]
+    for elapsed in (21_000_000, 22_000_000, 23_000_000):
+        action(robot, out)
+    assert arm.writes[-1][0][13] == first
+    elapsed = 40_000_000
+    robot.tick_teleop_once(out)
+    assert arm.writes[-1][0][13] == pytest.approx(first + 0.08)
+    action(robot, out, tracking="LOST", age_ms=17)
+    assert out.payload("tracking_status")["safety_state"] == "FROZEN_LOST"
+    elapsed = 60_000_000
+    action(robot, out, target=[0.0] * 25)
+    assert arm.writes[-1][0][13] == pytest.approx(first + 0.06)
+
+
+def test_cached_telemetry_keeps_capture_time_and_is_only_emitted_once(setup):
+    robot, out, arm, _ = setup
+    arm.capture_ns = 42
+    arm.capture_utc_ns = 123
+    robot.tick_teleop_once(out)
+    assert out.events["joint_state"][1]["capture_monotonic_ns"] == 42
+    assert out.events["imu_state"][1]["capture_utc_ns"] == 123
+    del out.events["joint_state"], out.events["imu_state"]
+    robot.tick_teleop_once(out)
+    assert "joint_state" not in out.events and "imu_state" not in out.events

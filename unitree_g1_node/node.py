@@ -80,6 +80,7 @@ _ADVERTISED_VERBS = (
     "vendor.unitree.g1.lowcmd.swing_ankles",
     "vendor.unitree.g1.lowcmd.set_pose",
 )
+_TELEOP_TICK_NS = 20_000_000
 _TELEOP_VERBS = ("vendor.unitree.g1.teleop.enable", "vendor.unitree.g1.teleop.disable")
 
 # SPEC-VENDOR-NODE-V1 v1.1 per-verb safety_tier classification.
@@ -158,6 +159,9 @@ class UnitreeG1Node:
         self._stream_enabled_ns = 0
         self._stream_last_frame_ns = 0
         self._stream_source_ns = 0
+        self._stream_next_step_ns = 0
+        self._pending_action = None
+        self._last_telemetry_ns = 0
         self._stream_watchdog_ns = 0
         self._stream_metadata: dict = {}
         self._unleased_reported = False
@@ -773,6 +777,8 @@ class UnitreeG1Node:
             self._stream_guard = guard
             self._stream_owner = token
             self._stream_enabled_ns = now_ns
+            self._stream_next_step_ns = now_ns
+            self._pending_action = None
             self._stream_last_frame_ns = now_ns
             self._stream_source_ns = 0
             self._stream_watchdog_ns = timeout * 1_000_000
@@ -784,6 +790,7 @@ class UnitreeG1Node:
         with self._teleop_lock:
             self._require_stream_lease(envelope)
             self._stream_owner = None
+            self._pending_action = None
             self._unleased_reported = False
         return {"ok": True}
 
@@ -797,6 +804,7 @@ class UnitreeG1Node:
     def _stop_teleop(self) -> None:
         with self._teleop_lock:
             self._stream_owner = None
+            self._pending_action = None
             if self._stream_guard is not None:
                 self._stream_guard.estop()
             if self._teleop is not None:
@@ -852,37 +860,64 @@ class UnitreeG1Node:
             ):
                 self._publish_safety_event(node, {"event": "teleop_invalid_frame"})
                 return
-            if source != self._stream_metadata.get("source_id", source) or capture_mono <= self._stream_source_ns:
+            if source != self._stream_metadata.get("source_id", source):
                 return
-            # Monotonic epochs differ across hosts. Convert the capture age
-            # from synchronized UTC into the receiver's monotonic clock.
+            if tracking == "OK" and capture_mono <= self._stream_source_ns:
+                return
+
+            # Translate cross-host capture time into the receiver's monotonic clock.
             frame_ns = now_ns - (time.time_ns() - capture_utc)
-            if frame_ns < self._stream_enabled_ns and tracking == "OK":
-                # A stale frame still drives the timeout transition.
-                frame_ns = min(frame_ns, now_ns - self._stream_watchdog_ns - 1)
-            self._stream_source_ns = capture_mono
-            self._stream_metadata = md
-            telemetry = self._teleop.telemetry()
-            if telemetry is None:
-                self._stream_failed(node)
-                return
-            current, _ = telemetry
-            target = value.to_numpy(zero_copy_only=False).copy()
-            target[:12] = current[:12]
-            result = self._stream_guard.filter_command(
-                target, current, tracking_state=tracking, now_ns=now_ns, frame_ts_ns=frame_ns,
+            fresh = (
+                capture_mono > self._stream_source_ns
+                and self._stream_enabled_ns <= frame_ns <= now_ns
+                and now_ns - frame_ns <= self._stream_watchdog_ns
             )
-            if self._stream_enabled_ns <= frame_ns <= now_ns and now_ns - frame_ns <= self._stream_watchdog_ns:
+            if fresh:
                 self._stream_last_frame_ns = frame_ns
+                self._stream_source_ns = capture_mono
+            elif tracking == "OK":
+                # Old/future captures may freeze the output but must never drive it.
+                frame_ns = now_ns - self._stream_watchdog_ns - 1
+
+            self._stream_metadata = md
+            target = value.to_numpy(zero_copy_only=False)
+            if tracking != "OK" or not fresh:
+                self._pending_action = None
+                self._filter_action(node, target, tracking, frame_ns, now_ns)
+            else:
+                self._pending_action = (target, tracking, frame_ns)
+                self._apply_pending_action(node, now_ns)
+
+    def _apply_pending_action(self, node, now_ns):
+        if self._pending_action is not None and now_ns >= self._stream_next_step_ns:
+            target, tracking, frame_ns = self._pending_action
+            self._pending_action = None
+            self._stream_next_step_ns = now_ns + _TELEOP_TICK_NS
+            self._filter_action(node, target, tracking, frame_ns, now_ns)
+
+    def _filter_action(self, node, target, tracking, frame_ns, now_ns):
+        telemetry = self._teleop.telemetry()
+        if telemetry is None:
+            self._stream_failed(node)
+            return
+        current = self._teleop.guard_reference(telemetry.joints)
+        target = target.copy()
+        target[:12] = telemetry.joints[:12]
+        result = self._stream_guard.filter_command(
+            target, current, tracking_state=tracking, now_ns=now_ns, frame_ts_ns=frame_ns,
+        )
+        if result.safety_state in ("ACTIVE", "CLAMPED") and (
+            self._teleop.holding or result.reason != "workspace"
+        ):
             try:
                 self._teleop.apply(result.command_25, now_ns)
             except (RuntimeError, OSError):
                 self._stream_failed(node)
                 return
-            if result.clamped:
-                self._publish_safety_event(node, {"event": "teleop_clamped", "details": {"reason": result.reason}})
-            self._publish_tracking(node, now_ns)
-            self._publish_stream_telemetry(node, now_ns)
+        if result.clamped:
+            self._publish_safety_event(node, {"event": "teleop_clamped", "details": {"reason": result.reason}})
+        self._publish_tracking(node, now_ns)
+        self._publish_stream_telemetry(node, telemetry)
 
     def _on_xr_gesture(self, event, node):
         try:
@@ -903,18 +938,18 @@ class UnitreeG1Node:
         self._publish_safety_event(node, {"event": "teleop_backend_unreachable"})
         self._publish_tracking(node, time.monotonic_ns())
 
-    def _publish_stream_telemetry(self, node, now_ns):
-        telemetry = self._teleop.telemetry()
-        if telemetry is None:
+    def _publish_stream_telemetry(self, node, telemetry):
+        if telemetry is None or telemetry.capture_monotonic_ns <= self._last_telemetry_ns:
             return
-        joints, imu = telemetry
+        self._last_telemetry_ns = telemetry.capture_monotonic_ns
         metadata = {
             "source_id": self._robot_id,
-            "capture_monotonic_ns": now_ns,
-            "capture_utc_ns": time.time_ns(),
+            "capture_monotonic_ns": telemetry.capture_monotonic_ns,
+            "capture_utc_ns": telemetry.capture_utc_ns,
         }
         if "joint_state" in self._stream_outputs:
-            node.send_output("joint_state", pa.array(joints, type=pa.float32()), metadata)
+            node.send_output("joint_state", pa.array(telemetry.joints, type=pa.float32()), metadata)
+        imu = telemetry.imu
         if "imu_state" in self._stream_outputs and len(imu) == 10 and np.isfinite(imu).all():
             node.send_output("imu_state", pa.array(imu, type=pa.float32()), metadata)
 
@@ -927,27 +962,25 @@ class UnitreeG1Node:
                 if telemetry is None:
                     self._stream_failed(node)
                     return
-                if (
-                    self._stream_owner is not None
-                    and now_ns - self._stream_last_frame_ns > self._stream_watchdog_ns
-                    and guard.safety_state != "FROZEN_TIMEOUT"
-                ):
-                    current, _ = telemetry
-                    guard.filter_command(
-                        current, current, tracking_state="OK", now_ns=now_ns,
-                        frame_ts_ns=self._stream_last_frame_ns,
-                    )
-                    self._stream_metadata = {**self._stream_metadata, "tracking_state": "LOST"}
-                    self._publish_tracking(node, now_ns)
+                if self._stream_owner is not None:
+                    if now_ns - self._stream_last_frame_ns > self._stream_watchdog_ns:
+                        self._pending_action = None
+                        if guard.safety_state != "FROZEN_TIMEOUT":
+                            self._stream_metadata = {**self._stream_metadata, "tracking_state": "LOST"}
+                            self._filter_action(
+                                node, telemetry.joints, "OK", self._stream_last_frame_ns, now_ns,
+                            )
+                    else:
+                        self._apply_pending_action(node, now_ns)
                 try:
                     self._teleop.tick(now_ns)
                 except (RuntimeError, OSError):
                     self._stream_failed(node)
                     return
-            self._publish_stream_telemetry(node, now_ns)
+            self._publish_stream_telemetry(node, telemetry)
 
     def _teleop_loop(self, node):
-        while not self._stop_event.wait(0.02):
+        while not self._stop_event.wait(_TELEOP_TICK_NS / 1e9):
             try:
                 self.tick_teleop_once(node)
             except Exception:

@@ -38,6 +38,7 @@ class LowStateSubscriber:
         self._lock = threading.Lock()
         self._latest: Any = None
         self._received_ns = 0
+        self._received_utc_ns = 0
         self._channel: Any = None
 
     def attach(self, dds_sub: Any) -> None:
@@ -50,12 +51,19 @@ class LowStateSubscriber:
         with self._lock:
             self._latest = msg
             self._received_ns = time.monotonic_ns()
+            self._received_utc_ns = time.time_ns()
 
     def latest(self, *, max_age_ns: int | None = None) -> Optional[Any]:
+        sample = self.latest_sample(max_age_ns=max_age_ns)
+        return None if sample is None else sample[0]
+
+    def latest_sample(self, *, max_age_ns: int | None = None) -> tuple[Any, int, int] | None:
         with self._lock:
+            if self._latest is None:
+                return None
             if max_age_ns is not None and time.monotonic_ns() - self._received_ns > max_age_ns:
                 return None
-            return self._latest
+            return self._latest, self._received_ns, self._received_utc_ns
 
 
 def make_lowstate_subscriber() -> LowStateSubscriber:
