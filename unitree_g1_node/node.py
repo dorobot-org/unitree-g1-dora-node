@@ -27,10 +27,12 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
+import numpy as np
 import pyarrow as pa
 
 from unitree_g1_node._watchdog import HeartbeatWatchdog
 from unitree_g1_node.client.types import G1BalanceMode, G1FsmId, G1MotionMode
+from unitree_g1_node.g1_23dof_dex1 import SafetyGuard
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +80,7 @@ _ADVERTISED_VERBS = (
     "vendor.unitree.g1.lowcmd.swing_ankles",
     "vendor.unitree.g1.lowcmd.set_pose",
 )
+_TELEOP_VERBS = ("vendor.unitree.g1.teleop.enable", "vendor.unitree.g1.teleop.disable")
 
 # SPEC-VENDOR-NODE-V1 v1.1 per-verb safety_tier classification.
 _VERB_SAFETY_TIER: dict[str, str] = {
@@ -130,6 +133,7 @@ class UnitreeG1Node:
         lowstate_sub: Any = None,
         controller_guard: Any = None,
         lowcmd_controller: Any = None,
+        teleop_controller: Any = None,
     ) -> None:
         self._robot_id = os.environ["ROBOT_ID"]
         heartbeat_timeout_ms = int(os.environ.get("HEARTBEAT_TIMEOUT_MS", "500"))
@@ -147,6 +151,17 @@ class UnitreeG1Node:
         # verbs return VENDOR_UNREACHABLE. The controller runs its own
         # 500 Hz thread internally; the node just swaps the active routine.
         self._lowcmd = lowcmd_controller
+        self._teleop = teleop_controller
+        self._teleop_lock = threading.RLock()
+        self._stream_owner: str | None = None
+        self._stream_guard: SafetyGuard | None = None
+        self._stream_enabled_ns = 0
+        self._stream_last_frame_ns = 0
+        self._stream_source_ns = 0
+        self._stream_watchdog_ns = 0
+        self._stream_metadata: dict = {}
+        self._unleased_reported = False
+        self._stream_outputs = {"joint_state", "imu_state", "tracking_status"}
 
         # Slot tracking — mirror A2/Navi pattern
         self._slot_lock = threading.Lock()
@@ -211,15 +226,24 @@ class UnitreeG1Node:
             "vendor.unitree.g1.lowcmd.stand_ready":   self._h_lowcmd_stand_ready,
             "vendor.unitree.g1.lowcmd.swing_ankles":  self._h_lowcmd_swing_ankles,
             "vendor.unitree.g1.lowcmd.set_pose":      self._h_lowcmd_set_pose,
+            "vendor.unitree.g1.teleop.enable": self._h_teleop_enable,
+            "vendor.unitree.g1.teleop.disable": self._h_teleop_disable,
         }
 
     # ---- dora event loop ----
 
     def on_event(self, event: dict[str, Any], node: Any) -> None:
-        """Dora pushes one event at a time. We only act on INPUT events for cmd_request."""
+        """Dispatch Dora input events to the command or streaming plane."""
         if event.get("type") != "INPUT":
             return
-        if event.get("id") != "cmd_request":
+        port = event.get("id")
+        if port == "action_joint":
+            self._on_action_joint(event, node)
+            return
+        if port == "xr_gesture":
+            self._on_xr_gesture(event, node)
+            return
+        if port != "cmd_request":
             return
 
         value = event.get("value")
@@ -279,7 +303,8 @@ class UnitreeG1Node:
             )
         else:
             try:
-                data = handler(envelope.get("params") or {}, envelope, node)
+                with self._teleop_lock:
+                    data = handler(envelope.get("params") or {}, envelope, node)
                 response = self._ok_response(envelope, data)
             except _VendorError as exc:
                 response = self._error_response(
@@ -316,6 +341,7 @@ class UnitreeG1Node:
         self._safe_stop_via_damp()
         with self._slot_lock:
             self._slot_holder = None
+        self._publish_tracking(dora_node, time.monotonic_ns())
         self._publish_safety_event(dora_node, {
             "event": "estop_triggered",
             "controller": _caller_id(envelope),
@@ -362,6 +388,7 @@ class UnitreeG1Node:
         self._safe_stop_via_damp()
         with self._slot_lock:
             self._slot_holder = None
+        self._publish_tracking(dora_node, time.monotonic_ns())
         return {"ok": True, "fsm_id": self._current_fsm_id}
 
     def _h_loco_stand_up(self, params: dict, envelope: dict, dora_node: Any) -> dict:
@@ -414,6 +441,8 @@ class UnitreeG1Node:
     def _h_loco_stop_move(self, params: dict, envelope: dict, dora_node: Any) -> dict:
         self._require_loco()
         self._claim_motion_slot(_caller_id(envelope))
+        self._stop_teleop()
+        self._publish_tracking(dora_node, time.monotonic_ns())
         try:
             self._loco.StopMove()
         except Exception as exc:  # noqa: BLE001
@@ -509,6 +538,9 @@ class UnitreeG1Node:
         fsm_id = int(params["fsm_id"])
         self._require_loco()
         self._claim_motion_slot(_caller_id(envelope))
+        if fsm_id == G1FsmId.DAMP.value:
+            self._stop_teleop()
+            self._publish_tracking(dora_node, time.monotonic_ns())
         try:
             self._loco.SetFsmId(fsm_id)
         except Exception as exc:  # noqa: BLE001
@@ -582,7 +614,7 @@ class UnitreeG1Node:
         """
         self._require_lowcmd()
         from ._lowcmd import Off  # noqa: PLC0415
-        self._claim_motion_slot(_caller_id(envelope))
+        self._claim_lowcmd_slot(envelope)
         self._lowcmd.set_routine(Off())
         return {"ok": True, "routine": "off"}
 
@@ -601,7 +633,7 @@ class UnitreeG1Node:
             raise _InvalidParamsError("'duration_s' must be > 0")
         self._require_lowcmd()
         from ._lowcmd import G1_NUM_MOTOR, HoldPose  # noqa: PLC0415
-        self._claim_motion_slot(_caller_id(envelope))
+        self._claim_lowcmd_slot(envelope)
         self._lowcmd.set_routine(
             HoldPose(target_q=[0.0] * G1_NUM_MOTOR, duration_s=float(duration_s))
         )
@@ -625,7 +657,7 @@ class UnitreeG1Node:
             raise _InvalidParamsError("'duration_s' must be > 0")
         self._require_lowcmd()
         from ._lowcmd import HoldPose, STAND_READY_POSE  # noqa: PLC0415
-        self._claim_motion_slot(_caller_id(envelope))
+        self._claim_lowcmd_slot(envelope)
         self._lowcmd.set_routine(HoldPose(
             target_q=list(STAND_READY_POSE),
             duration_s=float(duration_s),
@@ -659,7 +691,7 @@ class UnitreeG1Node:
             raise _InvalidParamsError("'cycle_s' must be > 0")
         self._require_lowcmd()
         from ._lowcmd import SwingAnkles  # noqa: PLC0415
-        self._claim_motion_slot(_caller_id(envelope))
+        self._claim_lowcmd_slot(envelope)
         self._lowcmd.set_routine(SwingAnkles(
             cycle_s=float(cycle_s),
             max_pitch_deg=float(max_pitch_deg),
@@ -698,9 +730,227 @@ class UnitreeG1Node:
         if duration_s <= 0:
             raise _InvalidParamsError("'duration_s' must be > 0")
         self._require_lowcmd()
-        self._claim_motion_slot(_caller_id(envelope))
+        self._claim_lowcmd_slot(envelope)
         self._lowcmd.set_routine(HoldPose(target_q=target, duration_s=float(duration_s)))
         return {"ok": True, "routine": "hold_pose", "target": "custom", "duration_s": float(duration_s)}
+
+    # ---- lease-gated streaming ----
+
+    def _require_stream_lease(self, envelope: dict) -> str:
+        token = (envelope.get("auth") or {}).get("cmd_token")
+        with self._slot_lock:
+            if not isinstance(token, str) or not token or self._slot_holder != token:
+                raise _ControllerBusyError("streaming requires the current ARP controller lease")
+        return token
+
+    def _h_teleop_enable(self, params: dict, envelope: dict, dora_node: Any) -> dict:
+        mode = params.get("mode")
+        timeout = params.get("watchdog_timeout_ms", 100)
+        delta = params.get("max_delta_rad_per_tick", 0.08)
+        if mode not in ("arm_sdk", "lowcmd_sim"):
+            raise _InvalidParamsError("mode must be arm_sdk or lowcmd_sim")
+        if type(timeout) is not int or timeout <= 0:
+            raise _InvalidParamsError("watchdog_timeout_ms must be a positive integer")
+        if type(delta) not in (int, float) or not 0 < delta <= 0.08:
+            raise _InvalidParamsError("max_delta_rad_per_tick must be in (0, 0.08]")
+        guard = SafetyGuard(watchdog_timeout_ms=timeout, max_delta_rad_per_tick=delta)
+        with self._teleop_lock:
+            token = self._require_stream_lease(envelope)
+            if self._teleop is None:
+                raise _VendorError("VENDOR_UNREACHABLE", "streaming backend not configured")
+            if self._stream_owner is not None:
+                raise _ControllerBusyError("disable streaming before enabling it again")
+            if self._lowcmd is not None:
+                if self._lowcmd.current_routine_name != "off":
+                    raise _ControllerBusyError("disable lowcmd before enabling streaming")
+                self._lowcmd.stop()
+            now_ns = time.monotonic_ns()
+            try:
+                self._teleop.enable(mode, now_ns)
+            except RuntimeError as exc:
+                raise _VendorError("VENDOR_UNREACHABLE", str(exc)) from exc
+            self._stream_guard = guard
+            self._stream_owner = token
+            self._stream_enabled_ns = now_ns
+            self._stream_last_frame_ns = now_ns
+            self._stream_source_ns = 0
+            self._stream_watchdog_ns = timeout * 1_000_000
+            self._stream_metadata = {}
+            self._unleased_reported = False
+        return {"ok": True, "mode": mode}
+
+    def _h_teleop_disable(self, params: dict, envelope: dict, dora_node: Any) -> dict:
+        with self._teleop_lock:
+            self._require_stream_lease(envelope)
+            self._stream_owner = None
+            self._unleased_reported = False
+        return {"ok": True}
+
+    def _claim_lowcmd_slot(self, envelope):
+        self._claim_motion_slot(_caller_id(envelope))
+        self._stop_teleop()
+        # Legacy direct commands explicitly start their publisher.
+        if hasattr(self._lowcmd, "start"):
+            self._lowcmd.start()
+
+    def _stop_teleop(self) -> None:
+        with self._teleop_lock:
+            self._stream_owner = None
+            if self._stream_guard is not None:
+                self._stream_guard.estop()
+            if self._teleop is not None:
+                try:
+                    self._teleop.stop()
+                except Exception:
+                    logger.exception("failed to release streaming actuator overlay")
+
+    def _publish_tracking(self, node, now_ns, *, unleased=False):
+        with self._teleop_lock:
+            if self._stream_guard is None and not unleased:
+                return
+            md = self._stream_metadata
+            safety_state = self._stream_guard.safety_state if self._stream_guard else "FROZEN_LOST"
+            if unleased and safety_state != "ESTOPPED":
+                safety_state = "FROZEN_LOST"
+            payload = {
+                "source_id": md.get("source_id", self._robot_id),
+                "tracking_state": "LOST" if unleased else md.get("tracking_state", "LOST"),
+                "calibrated": bool(md.get("calibration_id")),
+                "calibration_id": md.get("calibration_id", ""),
+                "safety_state": safety_state,
+                "ts_ns": now_ns,
+            }
+            if "tracking_status" in self._stream_outputs:
+                node.send_output("tracking_status", pa.array([json.dumps(payload)]))
+
+    def _on_action_joint(self, event, node):
+        now_ns = time.monotonic_ns()
+        with self._teleop_lock:
+            with self._slot_lock:
+                leased = self._stream_owner is not None and self._stream_owner == self._slot_holder
+            if not leased:
+                if not self._unleased_reported:
+                    self._unleased_reported = True
+                    self._publish_safety_event(node, {"event": "teleop_unleased"})
+                    self._publish_tracking(node, now_ns, unleased=True)
+                return
+
+            md = event.get("metadata") or {}
+            source = md.get("source_id")
+            calibration = md.get("calibration_id")
+            tracking = md.get("tracking_state")
+            capture_mono = md.get("capture_monotonic_ns")
+            capture_utc = md.get("capture_utc_ns")
+            value = event.get("value")
+            if (
+                not isinstance(source, str) or not source or not isinstance(calibration, str)
+                or tracking not in ("OK", "DEGRADED", "LOST")
+                or type(capture_mono) is not int or type(capture_utc) is not int
+                or not isinstance(value, pa.Array) or value.type != pa.float32()
+                or len(value) != 25 or value.null_count
+            ):
+                self._publish_safety_event(node, {"event": "teleop_invalid_frame"})
+                return
+            if source != self._stream_metadata.get("source_id", source) or capture_mono <= self._stream_source_ns:
+                return
+            # Monotonic epochs differ across hosts. Convert the capture age
+            # from synchronized UTC into the receiver's monotonic clock.
+            frame_ns = now_ns - (time.time_ns() - capture_utc)
+            if frame_ns < self._stream_enabled_ns and tracking == "OK":
+                # A stale frame still drives the timeout transition.
+                frame_ns = min(frame_ns, now_ns - self._stream_watchdog_ns - 1)
+            self._stream_source_ns = capture_mono
+            self._stream_metadata = md
+            telemetry = self._teleop.telemetry()
+            if telemetry is None:
+                self._stream_failed(node)
+                return
+            current, _ = telemetry
+            target = value.to_numpy(zero_copy_only=False).copy()
+            target[:12] = current[:12]
+            result = self._stream_guard.filter_command(
+                target, current, tracking_state=tracking, now_ns=now_ns, frame_ts_ns=frame_ns,
+            )
+            if self._stream_enabled_ns <= frame_ns <= now_ns and now_ns - frame_ns <= self._stream_watchdog_ns:
+                self._stream_last_frame_ns = frame_ns
+            try:
+                self._teleop.apply(result.command_25, now_ns)
+            except (RuntimeError, OSError):
+                self._stream_failed(node)
+                return
+            if result.clamped:
+                self._publish_safety_event(node, {"event": "teleop_clamped", "details": {"reason": result.reason}})
+            self._publish_tracking(node, now_ns)
+            self._publish_stream_telemetry(node, now_ns)
+
+    def _on_xr_gesture(self, event, node):
+        try:
+            gesture = json.loads(event["value"][0].as_py())
+            is_stop = gesture.get("gesture") == "BOTH_PALMS_STOP" and gesture.get("target_type") == "stop"
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            return
+        with self._teleop_lock:
+            if is_stop and self._stream_owner is not None:
+                source = self._stream_metadata.get("source_id")
+                if source is None or gesture.get("source_id") == source:
+                    self._h_estop({}, {}, node)
+
+    def _stream_failed(self, node):
+        self._safe_stop_via_damp()
+        with self._slot_lock:
+            self._slot_holder = None
+        self._publish_safety_event(node, {"event": "teleop_backend_unreachable"})
+        self._publish_tracking(node, time.monotonic_ns())
+
+    def _publish_stream_telemetry(self, node, now_ns):
+        telemetry = self._teleop.telemetry()
+        if telemetry is None:
+            return
+        joints, imu = telemetry
+        metadata = {
+            "source_id": self._robot_id,
+            "capture_monotonic_ns": now_ns,
+            "capture_utc_ns": time.time_ns(),
+        }
+        if "joint_state" in self._stream_outputs:
+            node.send_output("joint_state", pa.array(joints, type=pa.float32()), metadata)
+        if "imu_state" in self._stream_outputs and len(imu) == 10 and np.isfinite(imu).all():
+            node.send_output("imu_state", pa.array(imu, type=pa.float32()), metadata)
+
+    def tick_teleop_once(self, node, *, now_ns=None):
+        now_ns = time.monotonic_ns() if now_ns is None else now_ns
+        with self._teleop_lock:
+            telemetry = self._teleop.telemetry()
+            guard = self._stream_guard
+            if guard is not None and guard.safety_state != "ESTOPPED":
+                if telemetry is None:
+                    self._stream_failed(node)
+                    return
+                if (
+                    self._stream_owner is not None
+                    and now_ns - self._stream_last_frame_ns > self._stream_watchdog_ns
+                    and guard.safety_state != "FROZEN_TIMEOUT"
+                ):
+                    current, _ = telemetry
+                    guard.filter_command(
+                        current, current, tracking_state="OK", now_ns=now_ns,
+                        frame_ts_ns=self._stream_last_frame_ns,
+                    )
+                    self._stream_metadata = {**self._stream_metadata, "tracking_state": "LOST"}
+                    self._publish_tracking(node, now_ns)
+                try:
+                    self._teleop.tick(now_ns)
+                except (RuntimeError, OSError):
+                    self._stream_failed(node)
+                    return
+            self._publish_stream_telemetry(node, now_ns)
+
+    def _teleop_loop(self, node):
+        while not self._stop_event.wait(0.02):
+            try:
+                self.tick_teleop_once(node)
+            except Exception:
+                logger.exception("streaming telemetry tick failed")
 
     # ---- helpers: precondition / slot / safety ----
 
@@ -748,6 +998,7 @@ class UnitreeG1Node:
         offline), this is a no-op. Updates _current_fsm_id and clears
         _last_velocity. Watchdog motion_active is cleared.
         """
+        self._stop_teleop()
         if self._loco is not None:
             try:
                 self._loco.Damp()
@@ -765,9 +1016,10 @@ class UnitreeG1Node:
         job in Task 2.6, where the dora_node handle is available. Mirrors
         A2/Navi.
         """
-        self._safe_stop_via_damp()
-        with self._slot_lock:
-            self._slot_holder = None
+        with self._teleop_lock:
+            self._safe_stop_via_damp()
+            with self._slot_lock:
+                self._slot_holder = None
 
     # ---- capabilities advert + safety event publishing ----
 
@@ -788,7 +1040,7 @@ class UnitreeG1Node:
             "ts": _now_iso(),
             "commands": [
                 {"verb": v, "safety_tier": _VERB_SAFETY_TIER.get(v, "safe_motion")}
-                for v in _ADVERTISED_VERBS
+                for v in _ADVERTISED_VERBS + (_TELEOP_VERBS if self._teleop is not None else ())
             ],
             "streams": [
                 {
@@ -849,6 +1101,8 @@ class UnitreeG1Node:
         # controller holds the slot at the OS / motion_switcher layer.
         if self._guard is not None:
             self._guard.check()
+        if hasattr(dora_node, "node_config"):
+            self._stream_outputs.intersection_update(dora_node.node_config().get("outputs", ()))
         # Spec §12.1: publish capabilities advert exactly once on init.
         advert = self._build_capabilities_advert()
         dora_node.send_output("capabilities", pa.array([json.dumps(advert)]))
@@ -874,6 +1128,10 @@ class UnitreeG1Node:
                 daemon=True,
             ),
         ]
+        if self._teleop is not None:
+            self._workers.append(threading.Thread(
+                target=self._teleop_loop, args=(dora_node,), name="unitree-g1-teleop", daemon=True,
+            ))
         for t in self._workers:
             t.start()
         self._started = True
@@ -884,6 +1142,7 @@ class UnitreeG1Node:
         for t in self._workers:
             t.join(timeout=2.0)
         self._workers = []
+        self._stop_teleop()
         self._started = False
 
     def publish_state_once(self, dora_node: Any) -> None:
@@ -1084,6 +1343,7 @@ class UnitreeG1Node:
             holder_before_tick = self._slot_holder
         fired = self._watchdog.tick()
         if fired:
+            self._publish_tracking(dora_node, time.monotonic_ns())
             self._publish_safety_event(dora_node, {
                 "event": "deadman_timeout",
                 "controller": holder_before_tick,
@@ -1232,7 +1492,9 @@ def main() -> None:
     and Mode A state-stream wiring follows in a separate task.
     """
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
-    loco = switcher = lowstate_sub = lowcmd_controller = None
+    from ._arm_sdk import ArmSdkDex1Controller, DdsArmSdkBackend, LowCmdSimBackend
+
+    loco = switcher = lowstate_sub = lowcmd_controller = teleop_controller = None
     mujoco_sim = None
     if os.environ.get("UNITREE_G1_MUJOCO_SIM", "0") == "1":
         from unitree_g1_node._lowcmd import LowCmdController  # noqa: PLC0415
@@ -1254,8 +1516,8 @@ def main() -> None:
             crc_fn=lambda _lc: 0,
             control_dt_s=0.005,
         )
-        lowcmd_controller.start()
-        logger.info("UNITREE_G1_MUJOCO_SIM=1 — wired 29-DOF MuJoCo sim backend")
+        teleop_controller = ArmSdkDex1Controller(lowcmd_sim=LowCmdSimBackend(mujoco_sim))
+        logger.info("UNITREE_G1_MUJOCO_SIM=1 — wired MuJoCo sim backend")
     elif os.environ.get("UNITREE_G1_DISABLE_DDS", "0") == "1":
         # Offline mode (conformance runs, Mode B demos): inject in-package
         # fakes so motion verbs claim the slot and arm the watchdog
@@ -1335,7 +1597,10 @@ def main() -> None:
                 low_cmd_factory=unitree_hg_msg_dds__LowCmd_,
                 crc_fn=_crc.Crc,
             )
-            lowcmd_controller.start()
+            try:
+                teleop_controller = ArmSdkDex1Controller(arm_sdk=DdsArmSdkBackend(lowstate_sub))
+            except (ImportError, RuntimeError):
+                logger.exception("failed to initialize arm overlay and Dex1-1 DDS")
             logger.info(
                 "DDS wired (domain=%d iface=%r): LocoClient + MotionSwitcher + "
                 "rt/lowstate sub + rt/lowcmd controller all up",
@@ -1353,6 +1618,7 @@ def main() -> None:
         motion_switcher=switcher,
         lowstate_sub=lowstate_sub,
         lowcmd_controller=lowcmd_controller,
+        teleop_controller=teleop_controller,
     )
     from dora import Node  # lazy — Mode C-safe  # noqa: PLC0415
     dora_node = Node()

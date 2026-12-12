@@ -6,11 +6,16 @@ vendor: unitree
 model: g1
 inputs:
   - cmd_request
+  - action_joint
+  - xr_gesture
 outputs:
   - cmd_response
   - capabilities
   - state
   - safety_event
+  - joint_state
+  - imu_state
+  - tracking_status
 config:
   heartbeat_timeout_ms: 500
   dds_domain_id: 0

@@ -127,7 +127,12 @@ class SafetyGuard:
         max_step = self._max_delta * self._ramp_tick / 4
         delta = bounded - self._last_command
         applied_delta = np.clip(delta, -max_step, max_step)
-        self._last_command = (self._last_command + applied_delta).astype(np.float32)
+        candidate = (self._last_command + applied_delta).astype(np.float32)
+        # Check the actuator trajectory independently of source-supplied wrist poses.
+        midpoint = (self._last_command + candidate) * 0.5
+        if not all(self.wrists_in_workspace(_wrist_positions(pose)) for pose in (midpoint, candidate)):
+            return self._result("CLAMPED", "workspace")
+        self._last_command = candidate
         if np.any(bounded != target):
             return self._result("CLAMPED", "joint_limit")
         if np.any(applied_delta != delta):
@@ -136,3 +141,30 @@ class SafetyGuard:
 
     def wrists_in_workspace(self, positions: np.ndarray) -> bool:
         return bool(np.all((positions >= self._workspace_min) & (positions <= self._workspace_max)))
+
+
+def _rotation(axis: int, angle: float) -> np.ndarray:
+    cosine, sine = np.cos(angle), np.sin(angle)
+    rotation = np.eye(3)
+    first, second = (axis + 1) % 3, (axis + 2) % 3
+    rotation[first, first] = rotation[second, second] = cosine
+    rotation[first, second], rotation[second, first] = -sine, sine
+    return rotation
+
+
+def _wrist_positions(joints: np.ndarray) -> np.ndarray:
+    """Wrist origins from the G1 23-DOF model, in pelvis coordinates."""
+    waist = _rotation(2, joints[12])
+    wrists = []
+    for side, start, shoulder_y in ((1, 13, 0.10022), (-1, 18, -0.10021)):
+        pitch, roll, yaw, elbow = joints[start:start + 4]
+        position = waist @ [-0.0000072, shoulder_y, 0.29178]
+        rotation = waist @ _rotation(1, pitch)
+        position += rotation @ [0.0, side * 0.038, -0.013831]
+        rotation = rotation @ _rotation(0, roll - side * np.deg2rad(16))
+        position += rotation @ [0.0, side * 0.00624, -0.1032]
+        rotation = rotation @ _rotation(2, yaw)
+        position += rotation @ [0.015783, 0.0, -0.080518]
+        rotation = rotation @ _rotation(1, elbow)
+        wrists.append(position + rotation @ [0.1, side * 0.00188791, -0.01])
+    return np.array(wrists)

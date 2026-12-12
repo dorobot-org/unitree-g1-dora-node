@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Callable, Optional
 
 
@@ -36,20 +37,24 @@ class LowStateSubscriber:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._latest: Any = None
+        self._received_ns = 0
         self._channel: Any = None
 
     def attach(self, dds_sub: Any) -> None:
         """Wire ``dds_sub.Init(handler, ...)`` to update ``latest()``."""
         self._channel = dds_sub
         dds_sub.Init(self._on_msg, 10)
-        logger.info("LowStateSubscriber attached to rt/lowstate")
+        logger.debug("DDS state subscriber attached")
 
     def _on_msg(self, msg: Any) -> None:
         with self._lock:
             self._latest = msg
+            self._received_ns = time.monotonic_ns()
 
-    def latest(self) -> Optional[Any]:
+    def latest(self, *, max_age_ns: int | None = None) -> Optional[Any]:
         with self._lock:
+            if max_age_ns is not None and time.monotonic_ns() - self._received_ns > max_age_ns:
+                return None
             return self._latest
 
 
