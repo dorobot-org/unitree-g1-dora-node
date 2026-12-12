@@ -71,3 +71,40 @@ See [docs/sim-setup-mujoco.md](docs/sim-setup-mujoco.md) for optional external `
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
+
+## G1 23-DOF and Dex1-1 XR streaming
+
+Set `G1_MUJOCO_SCENE` to Unitree's `unitree_robots/g1/scene_23dof.xml`, activate
+the Python environment with the node, its `sim` extra, and ARP SDK installed,
+then run `dora run examples/dataflow-g1-23dof-xr-sim.yml`. The example runs the
+headset-free XR source at 50 Hz. The active ARP controller calls
+`vendor.unitree.g1.loco.stand_up` and then `vendor.unitree.g1.teleop.enable`
+with `{"mode":"lowcmd_sim","watchdog_timeout_ms":100,"max_delta_rad_per_tick":0.08}`.
+Use `arm_sdk` on the real G1 with standalone left and right Dex1-1 V1 grippers.
+`vendor.unitree.g1.teleop.disable` holds the last guarded pose. An emergency
+stop or controller release disengages the arm overlay.
+
+Run XR inside a Dora graph with `python -m unitree_g1_node.xr_teleop.node` and
+a `tick` input connected to `dora/timer/millis/20`. Set `--source` to one of
+`mock`, `keyboard`, `recorded`, or `xr_teleoperate`.
+
+- `mock` accepts `--scenario lost|clamp|gesture`.
+- `keyboard` accepts terminal keystrokes or UTF-8 strings on the `keyboard`
+  input. W/S and I/K move the arms, C/O close and open the left gripper,
+  N emits a navigation gesture, and Space stops.
+- `recorded --recording trace.jsonl` replays one JSON object per line using
+  `capture_monotonic_ns`, `tracking_state`, `action_joint`, and
+  `xr_pose_keypoints`. Optional `gesture` fields are `name`, `hand`,
+  `confidence`, and `direction`.
+- `xr_teleoperate` uses [Unitree TeleVuer](https://github.com/unitreerobotics/televuer)
+  for WebXR hand tracking. Install TeleVuer and configure its TLS certificate
+  and key. Pass `--calibration calibration.yml` to load and persist the
+  source's neutral pose. Calibrate while the headset and both wrists are
+  tracked.
+
+Calibrate by sending `{"cmd":"calibrate_xr","source_id":"xr_teleoperate"}`
+to the XR node's `recorder_cmd` input, or install the `xr` extra and pass
+`--device-id` to subscribe to `dorobot/{device_id}/recorder/cmd` over Zenoh.
+For commands sent from another host, synchronize UTC clocks so the robot can
+check action age. After a two-palm stop, recalibrate the XR source and obtain
+ARP authorization again before resuming.

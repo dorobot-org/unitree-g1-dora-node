@@ -162,6 +162,7 @@ class UnitreeG1Node:
         self._stream_metadata: dict = {}
         self._unleased_reported = False
         self._stream_outputs = {"joint_state", "imu_state", "tracking_status"}
+        self._teleop_available = teleop_controller is not None
 
         # Slot tracking — mirror A2/Navi pattern
         self._slot_lock = threading.Lock()
@@ -756,8 +757,8 @@ class UnitreeG1Node:
         guard = SafetyGuard(watchdog_timeout_ms=timeout, max_delta_rad_per_tick=delta)
         with self._teleop_lock:
             token = self._require_stream_lease(envelope)
-            if self._teleop is None:
-                raise _VendorError("VENDOR_UNREACHABLE", "streaming backend not configured")
+            if not self._teleop_available:
+                raise _VendorError("VENDOR_UNREACHABLE", "streaming input or backend not configured")
             if self._stream_owner is not None:
                 raise _ControllerBusyError("disable streaming before enabling it again")
             if self._lowcmd is not None:
@@ -1040,7 +1041,7 @@ class UnitreeG1Node:
             "ts": _now_iso(),
             "commands": [
                 {"verb": v, "safety_tier": _VERB_SAFETY_TIER.get(v, "safe_motion")}
-                for v in _ADVERTISED_VERBS + (_TELEOP_VERBS if self._teleop is not None else ())
+                for v in _ADVERTISED_VERBS + (_TELEOP_VERBS if self._teleop_available else ())
             ],
             "streams": [
                 {
@@ -1102,7 +1103,9 @@ class UnitreeG1Node:
         if self._guard is not None:
             self._guard.check()
         if hasattr(dora_node, "node_config"):
-            self._stream_outputs.intersection_update(dora_node.node_config().get("outputs", ()))
+            config = dora_node.node_config()
+            self._stream_outputs.intersection_update(config.get("outputs", ()))
+            self._teleop_available = self._teleop is not None and "action_joint" in config.get("inputs", ())
         # Spec §12.1: publish capabilities advert exactly once on init.
         advert = self._build_capabilities_advert()
         dora_node.send_output("capabilities", pa.array([json.dumps(advert)]))
@@ -1128,7 +1131,7 @@ class UnitreeG1Node:
                 daemon=True,
             ),
         ]
-        if self._teleop is not None:
+        if self._teleop is not None and (self._teleop_available or self._stream_outputs):
             self._workers.append(threading.Thread(
                 target=self._teleop_loop, args=(dora_node,), name="unitree-g1-teleop", daemon=True,
             ))

@@ -152,12 +152,12 @@ def _rotation(axis: int, angle: float) -> np.ndarray:
     return rotation
 
 
-def _wrist_positions(joints: np.ndarray) -> np.ndarray:
-    """Wrist origins from the G1 23-DOF model, in pelvis coordinates."""
+def _wrist_frames(joints: np.ndarray):
+    """Wrist frames from the G1 23-DOF model, in pelvis coordinates."""
     waist = _rotation(2, joints[12])
     wrists = []
     for side, start, shoulder_y in ((1, 13, 0.10022), (-1, 18, -0.10021)):
-        pitch, roll, yaw, elbow = joints[start:start + 4]
+        pitch, roll, yaw, elbow, wrist_roll = joints[start:start + 5]
         position = waist @ [-0.0000072, shoulder_y, 0.29178]
         rotation = waist @ _rotation(1, pitch)
         position += rotation @ [0.0, side * 0.038, -0.013831]
@@ -166,5 +166,10 @@ def _wrist_positions(joints: np.ndarray) -> np.ndarray:
         rotation = rotation @ _rotation(2, yaw)
         position += rotation @ [0.015783, 0.0, -0.080518]
         rotation = rotation @ _rotation(1, elbow)
-        wrists.append(position + rotation @ [0.1, side * 0.00188791, -0.01])
-    return np.array(wrists)
+        position += rotation @ [0.1, side * 0.00188791, -0.01]
+        wrists.append((position, rotation @ _rotation(0, wrist_roll)))
+    return wrists
+
+
+def _wrist_positions(joints: np.ndarray) -> np.ndarray:
+    return np.array([position for position, _ in _wrist_frames(joints)])

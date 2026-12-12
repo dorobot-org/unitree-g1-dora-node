@@ -9,9 +9,13 @@ dependencies = [
     "numpy>=1.24",
     "pydantic>=2",
     "pyarrow>=14",
+    "PyYAML>=6",
 ]
 
 [project.optional-dependencies]
+xr = [
+    "eclipse-zenoh>=1",
+]
 sim = [
     "mujoco>=3.0",
 ]

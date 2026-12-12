@@ -167,3 +167,14 @@ def test_timely_lost_frames_stay_frozen_lost(setup, monkeypatch):
     action(node, out, tracking="LOST")
     node.tick_teleop_once(out)
     assert out.payload("tracking_status")["safety_state"] == "FROZEN_LOST"
+
+
+def test_legacy_dataflow_with_backend_retains_original_capabilities(setup):
+    robot, out, *_ = setup
+    out.node_config = lambda: {"inputs": {"cmd_request": {}}, "outputs": ["capabilities"]}
+    robot.start(out)
+    try:
+        assert len(out.payload("capabilities")["commands"]) == 25
+        assert not verb(robot, out, "vendor.unitree.g1.teleop.enable", mode="arm_sdk")["ok"]
+    finally:
+        robot.stop()

@@ -1,0 +1,76 @@
+"""Traceable gesture events and their frozen Dora JSON representation."""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class Gesture:
+    name: str
+    hand: str = "right"
+    confidence: float = 1.0
+    direction: tuple[float, float, float] = (1.0, 0.0, 0.0)
+
+
+class GestureMapper:
+    def map(self, gesture, *, source_id, capture_monotonic_ns):
+        name = gesture.name
+        confidence = float(gesture.confidence)
+        if not 0.0 <= confidence <= 1.0:
+            raise ValueError("gesture confidence must be in [0, 1]")
+        if name in ("PINCH", "OPEN_PALM"):
+            if gesture.hand not in ("left", "right"):
+                raise ValueError("gripper gesture needs a hand")
+            target = "gripper"
+            payload = {"hand": gesture.hand, "position": 1.0 if name == "PINCH" else 0.0}
+        elif name == "POINT_NAV":
+            direction = [float(component) for component in gesture.direction]
+            if len(direction) != 3 or not np.isfinite(direction).all():
+                raise ValueError("pointing gesture needs a finite XYZ direction")
+            target, payload = "nav", {"direction": direction}
+        elif name == "BOTH_PALMS_STOP":
+            target, payload = "stop", {}
+        else:
+            raise ValueError(f"unknown XR gesture {name!r}")
+        return {
+            "gesture": name,
+            "confidence": confidence,
+            "target_type": target,
+            "target_payload": payload,
+            "capture_monotonic_ns": capture_monotonic_ns,
+            "source_id": source_id,
+        }
+
+
+def recognize_hands(positions, pinches, head_rotation):
+    """Recognize four gestures from the Unitree TeleVuer OpenXR hand frames."""
+    observations = []
+    for hand_index, hand in enumerate(positions):
+        joints = np.asarray(hand)
+        finger_bases = joints[[5, 10, 15, 20]]
+        finger_tips = joints[[9, 14, 19, 24]]
+        finger_midpoints = joints[[6, 11, 16, 21]]
+        span = np.linalg.norm(finger_bases - joints[0], axis=1)
+        extended = np.linalg.norm(finger_tips - finger_bases, axis=1) > 0.85 * span
+        palm_normal = np.cross(finger_bases[0] - finger_bases[3], finger_bases[1] - joints[0])
+        palm_normal *= 1 if hand_index == 0 else -1
+        norm = np.linalg.norm(palm_normal)
+        open_palm = bool(extended.all() and np.all(span > 0.01))
+        facing_out = norm > 1e-6 and abs(float(palm_normal @ head_rotation[:, 2])) / norm > 0.6
+        raised = float((finger_bases[1] - joints[0]) @ head_rotation[:, 1]) > 0.015
+        pointing = bool(extended[0] and not extended[1:].any() and span[0] > 0.01)
+        direction = finger_tips[0] - finger_midpoints[0]
+        observations.append((open_palm, facing_out and raised, pointing, direction))
+
+    if all(palm and stop_pose for palm, stop_pose, _, _ in observations):
+        return Gesture("BOTH_PALMS_STOP")
+    for index, (open_palm, _, pointing, direction) in enumerate(observations):
+        hand = ("left", "right")[index]
+        if pinches[index]:
+            return Gesture("PINCH", hand)
+        if pointing and np.linalg.norm(direction) > 1e-6:
+            return Gesture("POINT_NAV", hand, direction=tuple(direction / np.linalg.norm(direction)))
+        if open_palm:
+            return Gesture("OPEN_PALM", hand)
+    return None
