@@ -1,4 +1,4 @@
-"""MuJoCo 29-DOF physics backend for Unitree G1 (official unitreerobotics/unitree_mujoco MJCF).
+"""MuJoCo 23-DOF and 29-DOF physics backend for Unitree G1 (official unitreerobotics/unitree_mujoco MJCF).
 
 Exposes drop-in adapters matching UnitreeG1Node's injected dependencies:
   - ``sim.loco_client``        (high-level LocoClient methods: Start, Damp, StandUp, Sit, Move, WaveHand, ShakeHand, ...)
@@ -7,7 +7,7 @@ Exposes drop-in adapters matching UnitreeG1Node's injected dependencies:
   - ``sim.lowcmd_publisher``   (Write(low_cmd) driving real 29-DOF PD+FF torques from LowCmdController)
 
 Activated in ``unitree_g1_node.node.main()`` when ``UNITREE_G1_MUJOCO_SIM=1`` and
-``G1_MUJOCO_SCENE`` points to an external ``scene_29dof.xml`` checkout.
+``G1_MUJOCO_SCENE`` points to an official G1 scene XML.
 
 Mode-C safety: does not import ``dora`` or ``unitree_sdk2py``; ``mujoco`` is lazy-imported inside ``__init__``.
 """
@@ -15,6 +15,7 @@ Mode-C safety: does not import ``dora`` or ``unitree_sdk2py``; ``mujoco`` is laz
 from __future__ import annotations
 
 import math
+from contextlib import AbstractContextManager
 import threading
 import time
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ from typing import Any, Callable, List, Optional
 
 from unitree_g1_node._lowcmd import DEFAULT_KD, DEFAULT_KP, G1JointIndex, G1_NUM_MOTOR, STAND_READY_POSE
 from unitree_g1_node.client.types import G1FsmId
+from unitree_g1_node.g1_23dof_dex1 import BODY_MOTOR_INDICES, JOINT_NAMES_25
 
 
 def _finite(value: Any, name: str) -> float:
@@ -57,6 +59,8 @@ class _SimMotorState:
 class _SimLowState:
     mode_machine: int = 1
     tick: int = 0
+    capture_monotonic_ns: int = 0
+    capture_utc_ns: int = 0
     imu_state: _SimImuState = field(default_factory=_SimImuState)
     motor_state: List[_SimMotorState] = field(
         default_factory=lambda: [_SimMotorState() for _ in range(G1_NUM_MOTOR)]
@@ -165,8 +169,8 @@ class _SimLowCmdPublisher:
         return 0
 
 
-class MujocoG1Sim:
-    """In-process MuJoCo 29-DOF physics simulator for Unitree G1."""
+class MujocoG1Sim(AbstractContextManager):
+    """In-process MuJoCo 23-DOF or 29-DOF physics simulator for Unitree G1."""
 
     def __init__(
         self,
@@ -177,7 +181,7 @@ class MujocoG1Sim:
     ) -> None:
         raw = str(scene_path).strip() if scene_path is not None else ""
         if not raw:
-            raise ValueError("G1_MUJOCO_SCENE must be set to a valid MuJoCo scene_29dof.xml path")
+            raise ValueError("G1_MUJOCO_SCENE must be set to a valid MuJoCo scene path")
         path = Path(raw)
         if not path.is_file():
             raise FileNotFoundError(f"MuJoCo G1 scene file not found: {path}")
@@ -200,21 +204,25 @@ class MujocoG1Sim:
         self._base_z = 0.74
         self._stand_z_offset = 0.0
         self._base_yaw = 0.0
-        if self._has_free_root and self.model.nq >= 7 + G1_NUM_MOTOR:
+        if self._has_free_root:
             self.data.qpos[0:7] = [0.0, 0.0, self._base_z, 1.0, 0.0, 0.0, 0.0]
-            self.data.qpos[7 : 7 + G1_NUM_MOTOR] = STAND_READY_POSE
-        mujoco.mj_forward(self.model, self.data)
 
-        # Actuator mapping: (aid, qpos_adr, dof_adr, kp, kd, ctrl_lo, ctrl_hi)
-        self._actuators: list[tuple[int, int, int, float, float, float, float]] = []
+        # Track both the MuJoCo actuator ID and its padded DDS motor slot.
+        motor_slots = dict(zip(JOINT_NAMES_25[:23], BODY_MOTOR_INDICES))
+        self._actuators: list[tuple[int, int, int, int, float, float, float, float]] = []
         for aid in range(min(self.model.nu, G1_NUM_MOTOR)):
             jid = int(self.model.actuator_trnid[aid][0])
+            name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, jid) or ""
+            slot = motor_slots.get(name.removesuffix("_joint"), aid)
             qadr = int(self.model.jnt_qposadr[jid])
             dadr = int(self.model.jnt_dofadr[jid])
             lo, hi = float(self.model.actuator_ctrlrange[aid][0]), float(self.model.actuator_ctrlrange[aid][1])
             if lo == 0.0 and hi == 0.0:
                 lo, hi = -88.0, 88.0
-            self._actuators.append((aid, qadr, dadr, DEFAULT_KP[aid], DEFAULT_KD[aid], lo, hi))
+            self._actuators.append((aid, slot, qadr, dadr, DEFAULT_KP[slot], DEFAULT_KD[slot], lo, hi))
+            if self._has_free_root:
+                self.data.qpos[qadr] = STAND_READY_POSE[slot]
+        mujoco.mj_forward(self.model, self.data)
 
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
@@ -240,6 +248,8 @@ class MujocoG1Sim:
             (0, 0.0, 0.0, 0.0, 0.0, 0.0) for _ in range(G1_NUM_MOTOR)
         ]
         self._latest_state: Optional[_SimLowState] = None
+        self._dex1_target = [0.0, 0.0]
+        self._dex1_position = [0.0, 0.0]
 
         self.loco_client = _SimLocoClient(self)
         self.motion_switcher = _SimMotionSwitcher(self)
@@ -257,6 +267,17 @@ class MujocoG1Sim:
             target=self._sim_loop, name="unitree-g1-mujoco-sim", daemon=True
         )
         self._thread.start()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def set_dex1_target(self, positions) -> None:
+        with self._lock:
+            self._dex1_target = [max(0.0, min(1.0, _finite(q, "Dex1 position"))) for q in positions]
+
+    def dex1_position(self) -> tuple[float, float]:
+        with self._lock:
+            return tuple(self._dex1_position)
 
     # ---- high-level & low-level control setters ----
 
@@ -424,8 +445,8 @@ class MujocoG1Sim:
 
         for _ in range(substeps):
             if lowcmd_active:
-                for aid, qadr, dadr, _kp, _kd, lo, hi in self._actuators:
-                    mode, q_des, dq_des, kp, kd, tau_ff = self._lowcmd_targets[aid]
+                for aid, slot, qadr, dadr, _kp, _kd, lo, hi in self._actuators:
+                    mode, q_des, dq_des, kp, kd, tau_ff = self._lowcmd_targets[slot]
                     if mode == 0:
                         self.data.ctrl[aid] = 0.0
                     else:
@@ -436,14 +457,14 @@ class MujocoG1Sim:
             elif fsm == 0:
                 self.data.ctrl[:] = 0.0
             elif fsm == G1FsmId.DAMP.value:
-                for aid, _qadr, dadr, _kp, kd, lo, hi in self._actuators:
+                for aid, _slot, _qadr, dadr, _kp, kd, lo, hi in self._actuators:
                     tau = -(kd * 4.0) * float(self.data.qvel[dadr])
                     self.data.ctrl[aid] = max(lo, min(hi, tau))
             else:
-                for aid, qadr, dadr, kp, kd, lo, hi in self._actuators:
+                for aid, slot, qadr, dadr, kp, kd, lo, hi in self._actuators:
                     q_cur = float(self.data.qpos[qadr])
                     qd_cur = float(self.data.qvel[dadr])
-                    tau = kp * (q_targets[aid] - q_cur) - kd * qd_cur
+                    tau = kp * (q_targets[slot] - q_cur) - kd * qd_cur
                     self.data.ctrl[aid] = max(lo, min(hi, tau))
 
             if self._has_free_root:
@@ -452,6 +473,11 @@ class MujocoG1Sim:
             if self._has_free_root:
                 self._pin_root_locked()
             self._step_count += 1
+
+        max_gripper_step = 2.0 * batch_dt
+        for i, target in enumerate(self._dex1_target):
+            delta = target - self._dex1_position[i]
+            self._dex1_position[i] += max(-max_gripper_step, min(max_gripper_step, delta))
 
         self._battery_soc = max(5.0, round(self._battery_soc - 0.00005, 4))
 
@@ -468,21 +494,21 @@ class MujocoG1Sim:
 
     def _refresh_lowstate_locked(self) -> None:
         half = 0.5 * self._base_yaw
-        motors: list[_SimMotorState] = []
-        for aid, qadr, dadr, _kp, _kd, _lo, _hi in self._actuators:
-            motors.append(
-                _SimMotorState(
-                    q=round(float(self.data.qpos[qadr]), 5),
-                    dq=round(float(self.data.qvel[dadr]), 5),
-                    tau_est=round(float(self.data.ctrl[aid]), 4),
-                    temperature=32,
-                    mode=0 if self._fsm_id == G1FsmId.DAMP.value else 1,
-                    lost=False,
-                )
+        motors = [_SimMotorState(mode=0) for _ in range(G1_NUM_MOTOR)]
+        for aid, slot, qadr, dadr, _kp, _kd, _lo, _hi in self._actuators:
+            motors[slot] = _SimMotorState(
+                q=round(float(self.data.qpos[qadr]), 5),
+                dq=round(float(self.data.qvel[dadr]), 5),
+                tau_est=round(float(self.data.ctrl[aid]), 4),
+                temperature=32,
+                mode=0 if self._fsm_id == G1FsmId.DAMP.value else 1,
+                lost=False,
             )
         self._latest_state = _SimLowState(
             mode_machine=1,
             tick=self._step_count,
+            capture_monotonic_ns=time.monotonic_ns(),
+            capture_utc_ns=time.time_ns(),
             imu_state=_SimImuState(
                 accelerometer=[0.0, 0.0, 9.81],
                 gyroscope=[0.0, 0.0, round(self._cmd_vel["vyaw"], 4)],
