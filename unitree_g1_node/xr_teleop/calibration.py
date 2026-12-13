@@ -82,8 +82,15 @@ class XrCalibration:
     def from_neutral(cls, poses, *, calibration_id=None, openxr=True):
         poses = np.asarray(poses, dtype=float).reshape(3, 7)
         basis = _OPENXR_TO_G1 if openxr else np.eye(3)
+        head = basis @ quaternion_matrix(poses[0, 3:]) @ basis.T
+        heading = head[:2, 0]
+        if np.linalg.norm(heading) < 1e-6:
+            # A vertical gaze has no horizontal forward vector.
+            heading = np.array([head[1, 1], -head[0, 1]])
+        cos_yaw, sin_yaw = heading / np.linalg.norm(heading)
+        inverse_yaw = np.array([[cos_yaw, sin_yaw, 0], [-sin_yaw, cos_yaw, 0], [0, 0, 1]])
         transform = np.eye(4)
-        transform[:3, :3] = basis @ quaternion_matrix(poses[0, 3:]).T
+        transform[:3, :3] = inverse_yaw @ basis
         transform[:3, 3] = (0, 0, 0.42) - transform[:3, :3] @ poses[0, :3]
         identifier = calibration_id or str(uuid4())
         wrists = cls(identifier, transform).transform(poses).reshape(3, 7)[1:]

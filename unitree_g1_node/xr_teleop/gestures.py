@@ -4,6 +4,33 @@ from dataclasses import dataclass
 
 import numpy as np
 
+_STOP_MIN_CONFIDENCE = 0.8
+_STOP_MIN_FRAMES = 3
+_STOP_MAX_GAP_NS = 60_000_000
+
+
+class StopGestureDebounce:
+    """Confirm distinct, consecutive two-palm stop observations."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._last_ns = -1
+        self._count = 0
+
+    def observe(self, capture_ns, confidence, *, after_ns=-1):
+        if capture_ns <= self._last_ns:
+            return False
+        if after_ns > self._last_ns or capture_ns - self._last_ns > _STOP_MAX_GAP_NS:
+            self._count = 0
+        self._last_ns = capture_ns
+        if type(confidence) in (int, float) and _STOP_MIN_CONFIDENCE <= confidence <= 1.0:
+            self._count += 1
+        else:
+            self._count = 0
+        return self._count >= _STOP_MIN_FRAMES
+
 
 @dataclass(frozen=True)
 class Gesture:
@@ -58,14 +85,15 @@ def recognize_hands(positions, pinches, head_rotation):
         palm_normal *= 1 if hand_index == 0 else -1
         norm = np.linalg.norm(palm_normal)
         open_palm = bool(extended.all() and np.all(span > 0.01))
-        facing_out = norm > 1e-6 and abs(float(palm_normal @ head_rotation[:, 2])) / norm > 0.6
+        facing_score = min(1.0, abs(float(palm_normal @ head_rotation[:, 2])) / norm) if norm > 1e-6 else 0.0
         raised = float((finger_bases[1] - joints[0]) @ head_rotation[:, 1]) > 0.015
         pointing = bool(extended[0] and not extended[1:].any() and span[0] > 0.01)
         direction = finger_tips[0] - finger_midpoints[0]
-        observations.append((open_palm, facing_out and raised, pointing, direction))
+        observations.append((open_palm, facing_score if raised else 0.0, pointing, direction))
 
-    if all(palm and stop_pose for palm, stop_pose, _, _ in observations):
-        return (Gesture("BOTH_PALMS_STOP"),)
+    if len(observations) == 2 and all(palm and score > 0.6 for palm, score, _, _ in observations):
+        confidence = min(score for _, score, _, _ in observations)
+        return (Gesture("BOTH_PALMS_STOP", confidence=confidence),)
     gestures = []
     for index, (open_palm, _, pointing, direction) in enumerate(observations):
         hand = ("left", "right")[index]

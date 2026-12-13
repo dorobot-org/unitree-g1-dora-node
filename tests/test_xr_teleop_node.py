@@ -1,10 +1,11 @@
+from dataclasses import replace
 import json
 
 import numpy as np
 import pyarrow as pa
 import pytest
 
-from unitree_g1_node.xr_teleop.calibration import XrCalibration
+from unitree_g1_node.xr_teleop.calibration import XrCalibration, matrix_quaternion
 from unitree_g1_node.xr_teleop.gestures import Gesture, GestureMapper
 from unitree_g1_node.xr_teleop.node import XrTeleopNode
 from unitree_g1_node.xr_teleop.sources import (
@@ -30,7 +31,7 @@ def test_mock_50hz_exact_wire_schema():
             }
         assert out.payload("tracking_status") == {
             "source_id": "mock", "tracking_state": "OK", "calibrated": True,
-            "calibration_id": "mock-neutral", "safety_state": "ACTIVE", "ts_ns": now,
+            "calibration_id": "mock-neutral", "safety_state": "ACTIVE", "ts_ns": now + 123,
         }
 
 
@@ -50,6 +51,21 @@ def test_calibration_neutral_pose_round_trips_and_applies_rigid_transform(tmp_pa
     np.testing.assert_allclose(transformed[0, :3], [0, 0, 0.42])
     np.testing.assert_allclose(transformed[1, :3] - transformed[0, :3], [0, -1, 0])
     np.testing.assert_allclose(transformed[2, :3] - transformed[0, :3], [-1, 0, 0])
+
+
+@pytest.mark.parametrize("openxr", [True, False])
+def test_calibration_uses_heading_and_preserves_gravity_when_head_is_tilted(openxr):
+    basis = np.array([[0, 0, -1], [-1, 0, 0], [0, 1, 0]]) if openxr else np.eye(3)
+    yaw = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    pitch = np.array([[0.8, 0, 0.6], [0, 1, 0], [-0.6, 0, 0.8]])
+    roll = np.array([[1, 0, 0], [0, 0.8, -0.6], [0, 0.6, 0.8]])
+    poses = np.tile([0., 0., 0., 0., 0., 0., 1.], (3, 1))
+    poses[0, 3:] = matrix_quaternion(basis.T @ yaw @ pitch @ roll @ basis)
+    poses[1, :3] = basis.T @ [0, 0, 1]
+    poses[2, :3] = basis.T @ [0, 1, 0]
+    result = XrCalibration.from_neutral(poses, openxr=openxr).transform(poses).reshape(3, 7)
+    np.testing.assert_allclose(result[1, :3] - result[0, :3], [0, 0, 1], atol=1e-7)
+    np.testing.assert_allclose(result[2, :3] - result[0, :3], [1, 0, 0], atol=1e-7)
 
 
 @pytest.mark.parametrize(("name", "target", "payload"), [
@@ -73,13 +89,13 @@ def test_mock_faults_and_stop_latch():
     node = XrTeleopNode(MockXrSource(scenario="gesture"))
     node.tick(out, now_ns=100, utc_ns=200)
     assert out.events["action_joint"][0][23].as_py() == 1.0
-    for index in range(1, 4):
+    for index in range(1, 6):
         node.tick(out, now_ns=100 + 20_000_000 * index, utc_ns=200 + 20_000_000 * index)
     assert out.payload("xr_gesture")["gesture"] == "BOTH_PALMS_STOP"
-    assert out.payload("tracking_status")["safety_state"] == "ESTOPPED"
+    assert out.payload("tracking_status")["safety_state"] == "FROZEN_LOST"
     assert out.events["action_joint"][1]["tracking_state"] == "LOST"
-    node.tick(out, now_ns=90_000_000, utc_ns=90_000_100)
-    assert out.payload("tracking_status")["safety_state"] == "ESTOPPED"
+    node.tick(out, now_ns=120_000_000, utc_ns=120_000_100)
+    assert out.payload("tracking_status")["safety_state"] == "FROZEN_LOST"
 
     for scenario, tracking in (("lost", "LOST"), ("clamp", "OK")):
         node = XrTeleopNode(MockXrSource(scenario=scenario))
@@ -146,7 +162,7 @@ def test_left_open_hand_does_not_hide_right_pinch():
     assert {(event.name, event.hand) for event in gestures} == {("OPEN_PALM", "left"), ("PINCH", "right")}
 
 
-def test_recorded_stop_survives_skipped_frame_and_lost_tracking(tmp_path):
+def test_recorded_single_stop_does_not_latch_across_a_skipped_frame(tmp_path):
     path = tmp_path / "stop.jsonl"
     reference = MockXrSource().sample(0, 0)
     rows = [{
@@ -154,12 +170,47 @@ def test_recorded_stop_survives_skipped_frame_and_lost_tracking(tmp_path):
         "tracking_state": "LOST" if index == 2 else "OK",
         "action_joint": reference.action.tolist(),
         "xr_pose_keypoints": reference.poses.flatten().tolist(),
-    } for index in range(3)]
+    } for index in range(4)]
     rows[1]["gesture"] = {"name": "BOTH_PALMS_STOP"}
     path.write_text("\n".join(json.dumps(row) for row in rows))
     node = XrTeleopNode(RecordedXrSource(path))
     out = Output()
     node.tick(out, now_ns=100_000_000, utc_ns=200_000_000)
     node.tick(out, now_ns=150_000_000, utc_ns=250_000_000)
-    assert out.payload("xr_gesture")["capture_monotonic_ns"] == 120_000_000
-    assert out.payload("tracking_status")["safety_state"] == "ESTOPPED"
+    node.tick(out, now_ns=160_000_000, utc_ns=260_000_000)
+    assert out.payload("tracking_status")["safety_state"] == "ACTIVE"
+
+
+def test_xr_debounces_stop_and_ignores_cached_or_low_confidence_observations():
+    source = MockXrSource()
+    base = source.sample(0, 0)
+    frames = iter([
+        (20, 0.9), (20, 0.9), (20, 0.9), (40, 0.79), (60, 0.9),
+        (80, None), (100, 0.9), (120, 0.9), (140, 0.9),
+    ])
+
+    def sample(now_ns, utc_ns):
+        capture_ms, confidence = next(frames)
+        gestures = () if confidence is None else (Gesture("BOTH_PALMS_STOP", confidence=confidence),)
+        return replace(base, capture_monotonic_ns=capture_ms * 1_000_000, gestures=gestures)
+
+    source.sample = sample
+    node = XrTeleopNode(source)
+    out = Output()
+    for tick in range(9):
+        node.tick(out, now_ns=(tick + 1) * 20_000_000, utc_ns=200_000_000)
+        expected = "FROZEN_LOST" if tick == 8 else "ACTIVE"
+        assert out.payload("tracking_status")["safety_state"] == expected
+
+
+def test_stop_waits_for_distinct_action_frames_when_head_tracking_is_cached():
+    source = MockXrSource()
+    frame = source.sample(20_000_000, 20_000_000)
+    source.sample = lambda now_ns, utc_ns: replace(
+        frame, hand_capture_monotonic_ns=now_ns, gestures=(Gesture("BOTH_PALMS_STOP"),),
+    )
+    node = XrTeleopNode(source)
+    out = Output()
+    for now_ns in (20_000_000, 40_000_000, 60_000_000):
+        node.tick(out, now_ns=now_ns, utc_ns=now_ns)
+        assert out.payload("tracking_status")["safety_state"] == "ACTIVE"

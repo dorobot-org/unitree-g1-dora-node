@@ -39,8 +39,9 @@ JOINT_NAMES_25: tuple[str, ...] = tuple(joint[0] for joint in _JOINTS)
 BODY_MOTOR_INDICES = (*range(13), *range(15, 20), *range(22, 27))
 _JOINT_MIN, _JOINT_MAX = np.array([joint[1:] for joint in _JOINTS], dtype=np.float32).T
 
-# Cartesian XYZ intervals in meters, relative to the pelvis.
-DEFAULT_WORKSPACE_BOUNDS = ((-0.35, 0.75), (-0.70, 0.70), (-0.30, 0.75))
+# Pelvis-relative wrist envelope in meters. Limit rearward and overhead reach
+# and keep wrists above the hip plane while allowing the neutral standing pose.
+DEFAULT_WORKSPACE_BOUNDS = ((-0.09, 0.34), (-0.40, 0.40), (0.0, 0.45))
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,11 @@ class SafetyGuard:
     def estop(self) -> None:
         self._estopped = True
         self.safety_state = "ESTOPPED"
+
+    def freeze(self, *, timed_out: bool = False) -> None:
+        if not self._estopped:
+            self.safety_state = "FROZEN_TIMEOUT" if timed_out else "FROZEN_LOST"
+            self._ramp_tick = 0
 
     def _result(self, state: str, reason: str) -> GuardResult:
         self.safety_state = state

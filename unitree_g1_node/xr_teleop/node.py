@@ -17,7 +17,7 @@ import pyarrow as pa
 
 from ..g1_23dof_dex1 import DEFAULT_WORKSPACE_BOUNDS, _JOINT_MAX, _JOINT_MIN, _wrist_frames
 from .calibration import XrCalibration, quaternion_matrix
-from .gestures import GestureMapper
+from .gestures import GestureMapper, StopGestureDebounce
 from .sources import (
     KeyboardXrSource,
     MockXrSource,
@@ -77,7 +77,10 @@ class XrTeleopNode:
             else source.calibration
         )
         self._pending_calibration = False
-        self._estopped = False
+        self._gesture_stopped = False
+        self._stop_gesture = StopGestureDebounce()
+        self._last_stop_frame_ns = -1
+        self._last_hand_observation_ns = -1
         self._last_gestures = set()
         self._gripper_targets = {}
         self._mapper = GestureMapper()
@@ -103,15 +106,17 @@ class XrTeleopNode:
                 new_calibration.save(self._path)
             self._calibration = new_calibration
             self._pending_calibration = False
-            self._estopped = False
+            self._gesture_stopped = False
+            self._stop_gesture.reset()
             self._retargeter = _WristRetargeter()
         calibration = self._calibration
         tracking = frame.tracking_state
+        self._observe_stop(node, frame)
         raw_poses = np.asarray(frame.poses, dtype=np.float32).flatten()
         keypoints = calibration.transform(frame.poses) if calibration else raw_poses
         gesture_keys = set()
         for gesture in frame.gestures:
-            if tracking != "OK" and gesture.name != "BOTH_PALMS_STOP":
+            if tracking != "OK" or gesture.name == "BOTH_PALMS_STOP":
                 continue
             key = (gesture.name, gesture.hand)
             gesture_keys.add(key)
@@ -125,16 +130,14 @@ class XrTeleopNode:
                 gesture, source_id=self.source.source_id,
                 capture_monotonic_ns=frame.capture_monotonic_ns if capture is None else capture,
             )
-            if event["target_type"] == "stop":
-                self._estopped = True
             if event["target_type"] == "gripper":
                 payload = event["target_payload"]
                 self._gripper_targets[23 if payload["hand"] == "left" else 24] = payload["position"]
             self._send(node, "xr_gesture", pa.array([json.dumps(event)]))
         self._last_gestures = gesture_keys
 
-        if self._estopped:
-            tracking, safety_state = "LOST", "ESTOPPED"
+        if self._gesture_stopped:
+            tracking, safety_state = "LOST", "FROZEN_LOST"
         elif tracking == "OK" and calibration is None:
             tracking, safety_state = "DEGRADED", "FROZEN_LOST"
         else:
@@ -160,9 +163,33 @@ class XrTeleopNode:
             "calibrated": calibration is not None,
             "calibration_id": metadata["calibration_id"],
             "safety_state": safety_state,
-            "ts_ns": now_ns,
+            "ts_ns": utc_ns,
         }
         self._send(node, "tracking_status", pa.array([json.dumps(status)]))
+
+    def _observe_stop(self, node, frame):
+        if frame.tracking_state != "OK":
+            self._stop_gesture.reset()
+            return
+        capture_ns = frame.capture_monotonic_ns
+        observation_ns = frame.hand_capture_monotonic_ns
+        if observation_ns is None:
+            observation_ns = capture_ns
+        # Cached head or hand data must not add a second vote for the same frame.
+        if capture_ns <= self._last_stop_frame_ns or observation_ns <= self._last_hand_observation_ns:
+            return
+        self._last_stop_frame_ns = capture_ns
+        self._last_hand_observation_ns = observation_ns
+        stop = next((
+            gesture for gesture in frame.gestures
+            if gesture.name == "BOTH_PALMS_STOP"
+            and gesture.capture_monotonic_ns in (None, capture_ns)
+        ), None)
+        if self._stop_gesture.observe(capture_ns, stop.confidence if stop else None):
+            self._gesture_stopped = True
+        if stop is not None:
+            event = self._mapper.map(stop, source_id=self.source.source_id, capture_monotonic_ns=capture_ns)
+            self._send(node, "xr_gesture", pa.array([json.dumps(event)]))
 
 
 def _read_command(value):

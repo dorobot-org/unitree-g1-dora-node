@@ -81,8 +81,18 @@ headset-free XR source at 50 Hz. The active ARP controller calls
 `vendor.unitree.g1.loco.stand_up` and then `vendor.unitree.g1.teleop.enable`
 with `{"mode":"lowcmd_sim","watchdog_timeout_ms":100,"max_delta_rad_per_tick":0.08}`.
 Use `arm_sdk` on the real G1 with standalone left and right Dex1-1 V1 grippers.
-`vendor.unitree.g1.teleop.disable` holds the last guarded pose. An emergency
-stop or controller release disengages the arm overlay.
+Both teleop verbs advertise the `full_actuation` safety tier.
+`watchdog_timeout_ms` accepts integers from 10 to 250 and defaults to 100.
+Stale actions and missing telemetry freeze the guarded targets. A continuous
+telemetry dropout escalates to Damp after 1.5 seconds while teleop owns the
+stream. The wrist workspace is pelvis-relative and spans X −0.09 to 0.34 m,
+Y −0.40 to 0.40 m, and Z 0 to 0.45 m.
+
+`vendor.unitree.g1.teleop.disable` holds the last guarded pose in simulation.
+On hardware it holds the grippers and releases the arm overlay over about
+0.5 seconds, then republishes zero overlay weight. A new enable or a direct
+lowcmd command can proceed once the overlay release completes. An emergency
+stop or controller release disengages the overlay immediately.
 
 Run XR inside a Dora graph with `python -m unitree_g1_node.xr_teleop.node` and
 a `tick` input connected to `dora/timer/millis/20`. Set `--source` to one of
@@ -100,11 +110,20 @@ a `tick` input connected to `dora/timer/millis/20`. Set `--source` to one of
   for WebXR hand tracking. Install TeleVuer and configure its TLS certificate
   and key. Pass `--calibration calibration.yml` to load and persist the
   source's neutral pose. Calibrate while the headset and both wrists are
-  tracked.
+  tracked. Calibration uses the headset's yaw and the tracking space's
+  gravity axis.
 
 Calibrate by sending `{"cmd":"calibrate_xr","source_id":"xr_teleoperate"}`
 to the XR node's `recorder_cmd` input, or install the `xr` extra and pass
 `--device-id` to subscribe to `dorobot/{device_id}/recorder/cmd` over Zenoh.
-For commands sent from another host, synchronize UTC clocks so the robot can
-check action age. After a two-palm stop, recalibrate the XR source and obtain
-ARP authorization again before resuming.
+Synchronize UTC clocks across hosts so the robot can check action age. The
+receiver accepts up to 50 ms of future skew and counts those frames as age zero.
+Both `tracking_status.ts_ns` values use UTC nanoseconds. The robot node's
+`tracking_status` reports the actuator safety state. The XR node reports
+tracking and calibration at the source. The `imu_state` quaternion uses
+`[w, x, y, z]` order.
+
+Three consecutive two-palm observations with confidence of at least 0.8
+freeze XR teleop, release the hardware arm overlay, and call `StopMove`
+while keeping the standing controller active. Recalibrate the XR source
+and enable teleop again before resuming. Use `robot.estop` for a full Damp stop.

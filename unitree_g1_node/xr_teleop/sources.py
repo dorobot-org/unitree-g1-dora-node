@@ -10,7 +10,7 @@ import numpy as np
 from .._lowcmd import STAND_READY_POSE
 from ..g1_23dof_dex1 import BODY_MOTOR_INDICES, _wrist_positions
 from .calibration import XrCalibration, matrix_quaternion, valid_pose_matrix
-from .gestures import Gesture, recognize_hands
+from .gestures import Gesture, _STOP_MIN_FRAMES, recognize_hands
 
 _STANDING_ACTION = np.array([STAND_READY_POSE[i] for i in BODY_MOTOR_INDICES] + [0, 0], dtype=np.float32)
 _HEAD = np.array([[0, 0, 0.42]])
@@ -27,6 +27,7 @@ class XrFrame:
     capture_monotonic_ns: int
     capture_utc_ns: int
     gestures: tuple[Gesture, ...] = ()
+    hand_capture_monotonic_ns: int | None = None
 
 
 class XrSource(Protocol):
@@ -55,8 +56,9 @@ class MockXrSource:
         gesture = None
         if self._scenario == "clamp":
             action[13] = 8.0
-        if self._scenario == "gesture" and self._tick < 4:
-            gesture = Gesture(("PINCH", "OPEN_PALM", "POINT_NAV", "BOTH_PALMS_STOP")[self._tick], "left")
+        if self._scenario == "gesture" and self._tick < 3 + _STOP_MIN_FRAMES:
+            name = ("PINCH", "OPEN_PALM", "POINT_NAV")[self._tick] if self._tick < 3 else "BOTH_PALMS_STOP"
+            gesture = Gesture(name, "left")
         self._tick += 1
         return XrFrame(action, poses, tracking, now_ns, utc_ns, (gesture,) if gesture else ())
 
@@ -72,21 +74,25 @@ class KeyboardXrSource:
         self.calibration = XrCalibration(f"{source_id}-neutral", np.eye(4))
         self._action = _STANDING_ACTION.copy()
         self._gesture = None
+        self._stop_frames_remaining = 0
 
     def feed(self, keys):
         arm_keys = {"w": (13, -0.05), "s": (13, 0.05), "i": (18, -0.05), "k": (18, 0.05)}
-        gesture_keys = {"c": "PINCH", "o": "OPEN_PALM", "n": "POINT_NAV", " ": "BOTH_PALMS_STOP"}
+        gesture_keys = {"c": "PINCH", "o": "OPEN_PALM", "n": "POINT_NAV"}
         for key in keys.lower():
             if key in arm_keys:
                 index, delta = arm_keys[key]
                 self._action[index] = np.clip(self._action[index] + delta, -1.2, 1.2)
-            if key in gesture_keys and (
-                self._gesture is None or self._gesture.name != "BOTH_PALMS_STOP"
-            ):
+            if key == " ":
+                self._stop_frames_remaining = _STOP_MIN_FRAMES
+            elif key in gesture_keys:
                 self._gesture = Gesture(gesture_keys[key], "left")
 
     def sample(self, now_ns, utc_ns):
         gesture, self._gesture = self._gesture, None
+        if self._stop_frames_remaining:
+            self._stop_frames_remaining -= 1
+            gesture = Gesture("BOTH_PALMS_STOP")
         poses = _NEUTRAL_POSES.copy()
         poses[1:, :3] = _wrist_positions(self._action)
         return XrFrame(self._action.copy(), poses, "OK", now_ns, utc_ns, (gesture,) if gesture else ())
@@ -171,7 +177,10 @@ class UnitreeXrTeleoperateSource:
             ])
             if hands is not None:
                 gestures = recognize_hands(*hands, matrices[0, :3, :3])
-        return XrFrame(None, self._poses, tracking, stamp, utc_ns - (now_ns - stamp), gestures)
+        return XrFrame(
+            None, self._poses, tracking, stamp, utc_ns - (now_ns - stamp), gestures,
+            hand_capture_monotonic_ns=wrists_ns,
+        )
 
     def close(self):
         if self._server is not None:

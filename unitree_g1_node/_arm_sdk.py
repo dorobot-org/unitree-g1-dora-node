@@ -8,6 +8,10 @@ import numpy as np
 from ._lowcmd import DEFAULT_KD, DEFAULT_KP, STAND_READY_POSE
 from .g1_23dof_dex1 import BODY_MOTOR_INDICES
 
+_WEIGHT_RAMP_NS = 500_000_000
+_RELEASE_RAMP_TICKS = 25  # 0.5 seconds at the node's 50 Hz actuator cadence.
+_RELEASE_ZERO_TICKS = 3
+
 
 @dataclass(frozen=True)
 class StreamingState:
@@ -25,8 +29,14 @@ class ArmSdkDex1Controller:
         self._backend = None
         self._command = None
         self._started_ns = 0
+        self._weight = 0.0
+        self._release_start_weight = 0.0
+        self._release_tick = None
+        self._zero_writes = 0
 
     def enable(self, mode, now_ns):
+        if self.releasing:
+            raise RuntimeError("wait for the arm overlay to finish releasing")
         backend = self._backends[mode]
         state = None if backend is None else backend.read()
         if state is None:
@@ -50,20 +60,62 @@ class ArmSdkDex1Controller:
     def holding(self):
         return self._command is not None
 
+    @property
+    def releasing(self):
+        return self._release_tick is not None
+
     def guard_reference(self, measured):
         return self._command if self.holding else measured
 
     def tick(self, now_ns):
-        if self._backend is not None and self.holding:
-            weight = (
-                min(1.0, max(0.01, (now_ns - self._started_ns) / 500_000_000))
-                if self._backend.ramp_weight else 1.0
-            )
-            self._backend.write(self._command, weight)
+        if not self.holding:
+            return
+        if self.releasing:
+            self._tick_release()
+            return
+        weight = (
+            min(1.0, max(0.01, (now_ns - self._started_ns) / _WEIGHT_RAMP_NS))
+            if self._backend.ramp_weight else 1.0
+        )
+        self._backend.write(self._command, weight)
+        self._weight = weight
 
-    def stop(self):
-        backend, self._backend = self._backend, None
-        command, self._command = self._command, None
+    def _tick_release(self):
+        self._release_tick = min(_RELEASE_RAMP_TICKS, self._release_tick + 1)
+        remaining = _RELEASE_RAMP_TICKS - self._release_tick
+        weight = self._release_start_weight * remaining / _RELEASE_RAMP_TICKS
+        self._backend.write(self._command, weight, hold_grippers=True)
+        if remaining == 0:
+            self._zero_writes += 1
+            if self._zero_writes >= _RELEASE_ZERO_TICKS:
+                self._clear_command()
+
+    def hold_during_dropout(self, now_ns):
+        if self.holding and self._backend.ramp_weight:
+            # Preserve the current arm blend and pause the ramp-in clock.
+            self._started_ns = now_ns - int(self._weight * _WEIGHT_RAMP_NS)
+            self._backend.write(self._command, self._weight, hold_grippers=True)
+
+    def disable(self):
+        """Release the arm overlay. The simulated lowcmd path continues holding."""
+        if self._backend is not None and self._backend.ramp_weight:
+            self.stop()
+
+    def _clear_command(self):
+        self._backend = None
+        self._command = None
+        self._release_tick = None
+        self._weight = 0.0
+        self._zero_writes = 0
+
+    def stop(self, *, immediate=False):
+        if not immediate and self.holding and self._backend.ramp_weight:
+            if not self.releasing:
+                self._release_start_weight = self._weight
+                self._release_tick = 0
+            return
+        backend, command = self._backend, self._command
+        self._clear_command()
         if backend is not None and command is not None:
             backend.write(command, 0.0)
 
@@ -173,13 +225,13 @@ class DdsArmSdkBackend:
         state, monotonic_ns, utc_ns = body
         return _read_state(state, grippers, monotonic_ns, utc_ns)
 
-    def write(self, pose, weight):
-        if weight:
+    def write(self, pose, weight, *, hold_grippers=False):
+        if weight and not hold_grippers:
             self._write_arm(pose, weight)
             self._write_grippers(pose[23:])
         else:
             try:
-                self._write_arm(pose, 0.0)
+                self._write_arm(pose, weight)
             finally:
                 self._write_grippers(None)
 

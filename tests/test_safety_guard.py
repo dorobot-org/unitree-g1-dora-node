@@ -52,6 +52,20 @@ def test_outside_workspace_holds_pose():
     assert result.reason == "workspace"
 
 
+@pytest.mark.parametrize(("start_pitch", "target_pitch"), [(0.7, 0.95), (-1.7, -2.0)])
+def test_robot_fk_rejects_wrist_behind_torso_or_above_work_area(start_pitch, target_pitch):
+    guard = SafetyGuard(max_delta_rad_per_tick=1)
+    current = np.zeros(25, dtype=np.float32)
+    current[13] = start_pitch
+    target = current.copy()
+    target[13] = target_pitch
+    accepted = guard.filter_command(current, current, tracking_state="OK", now_ns=0, frame_ts_ns=0)
+    assert accepted.safety_state == "ACTIVE"
+    result = guard.filter_command(target, current, tracking_state="OK", now_ns=1, frame_ts_ns=1)
+    assert result.reason == "workspace"
+    np.testing.assert_array_equal(result.command_25, current)
+
+
 @pytest.mark.parametrize(("tracking", "age_ms", "state"), [
     ("LOST", 0, "FROZEN_LOST"),
     ("DEGRADED", 0, "FROZEN_LOST"),
