@@ -152,13 +152,24 @@ def _tick(node, out):
     node.on_event({"type": "INPUT", "id": "tick", "value": pa.array([], type=pa.null()), "metadata": {}}, out)
 
 
-def _hardware_node(sdk, monkeypatch):
+@pytest.fixture
+def closing():
+    """Nodes to close at teardown, so a failed assertion cannot leak the poller thread."""
+    nodes = []
+    yield nodes
+    for node in nodes:
+        node.close()
+    assert POLLER_THREAD not in {t.name for t in threading.enumerate()}
+
+
+def _hardware_node(sdk, monkeypatch, closing, clock):
     monkeypatch.setattr(rnc1, "device_identity", lambda iface, body_ip: f"g1-mac:{iface}")
     env = {
         "UNITREE_G1_BACKEND": "hardware", "DDS_NETWORK_INTERFACE": "fake0",
         "UNITREE_G1_FSM_ALLOWLIST": "500",
     }
-    node = rnc1.build_node(env)
+    node = rnc1.build_node(env, clock=clock)
+    closing.append(node)
     deadline = time.monotonic() + 2.0
     while not sdk.rpc_calls and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -174,31 +185,31 @@ def _hardware_node(sdk, monkeypatch):
 
 
 @pytest.mark.parametrize("reply, granted", [((0, json.dumps({"data": 500})), True), ((3104, None), False)])
-def test_hardware_build_node_polls_the_fsm_for_grants(sdk, monkeypatch, reply, granted):
+def test_hardware_build_node_polls_the_fsm_for_grants(sdk, monkeypatch, closing, reply, granted):
     sdk.rpc_reply = reply
-    node = _hardware_node(sdk, monkeypatch)
-    try:
-        status = node.status()
-        assert (status["backend"], status["fault"], status["device_id"]) == ("hardware", None, "g1-mac:fake0")
-        request = {
-            "id": "g-1", "mode": "arm_sdk", "epoch": status["epoch"], "boot_id": status["boot_id"],
-            "issued_ns": time.monotonic_ns(),
-        }
-        _send(node, lambda *a: None, "mode", request)
-        status = node.status()
-        if granted:
-            assert status["grant_id"] == "g-1"
-        else:
-            assert status["mode_reject"] == {"id": "g-1", "reason": "fsm_unavailable"}
-        assert {c.registered[0] for c in sdk.rpc_clients} == {7001}
-        assert all(c.registered == [7001] for c in sdk.rpc_clients)
-        assert sdk.motion_constructed == [] and sdk.motion_calls == []
-    finally:
-        node.close()
-    assert POLLER_THREAD not in {t.name for t in threading.enumerate()}
-
-
-def test_fake_build_node_has_no_fsm_poller():
-    node = rnc1.build_node({"UNITREE_G1_BACKEND": "fake"})
-    assert POLLER_THREAD not in {t.name for t in threading.enumerate()}
+    # The node's clock runs 100 s ahead of the monotonic clock: a sample stamped by any
+    # other clock would be 100 s old and rejected, so a grant proves the poller shares it.
+    offset_ns = 100_000 * MS
+    clock = lambda: time.monotonic_ns() + offset_ns  # noqa: E731
+    node = _hardware_node(sdk, monkeypatch, closing, clock)
+    status = node.status()
+    assert (status["backend"], status["fault"], status["device_id"]) == ("hardware", None, "g1-mac:fake0")
+    request = {
+        "id": "g-1", "mode": "arm_sdk", "epoch": status["epoch"], "boot_id": status["boot_id"],
+        "issued_ns": clock(),
+    }
+    _send(node, lambda *a: None, "mode", request)
+    status = node.status()
+    if granted:
+        assert status["grant_id"] == "g-1", status["mode_reject"]
+    else:
+        assert status["mode_reject"] == {"id": "g-1", "reason": "fsm_unavailable"}
+    assert all(c.registered == [7001] for c in sdk.rpc_clients)
+    assert sdk.motion_constructed == [] and sdk.motion_calls == []
     node.close()
+    assert POLLER_THREAD not in {t.name for t in threading.enumerate()}
+
+
+def test_fake_build_node_has_no_fsm_poller(closing):
+    closing.append(rnc1.build_node({"UNITREE_G1_BACKEND": "fake"}))
+    assert POLLER_THREAD not in {t.name for t in threading.enumerate()}

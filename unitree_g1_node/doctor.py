@@ -2,17 +2,21 @@
 
     python -m unitree_g1_node.doctor --iface <nic> --seconds 5 --json
 
-It only listens and asks:
+What it does:
 - subscribes to ``rt/lowstate``, ``rt/dex1/left/state`` and ``rt/dex1/right/state``
-  for ``--seconds`` and reports each stream's rate, the oldest its latest sample
-  got (``max_age_ms``) and whether every sample was well formed;
-- reads the FSM id once through ``FsmReader`` (GetFsmId, the only API it registers);
+  for ``--seconds``. Per stream it reports ``first_sample_ms`` (when the first
+  sample arrived: DDS discovery and matching, which does not affect ``ok``),
+  ``rate_hz`` and ``max_age_ms`` (both measured from the first sample on: the
+  largest gap between samples, or from the last sample to the end) and ``valid``
+  (every sample well formed);
+- reads the FSM id once through ``FsmReader``, whose only requests are GetFsmId RPCs;
 - reads the device identity from the ARP table, as the driver reports it.
 
-It never creates a publisher, never calls a motion RPC and registers no API
-other than GetFsmId. ``ok`` needs all three streams valid and never older than
-100 ms (the age the driver accepts), an FSM id and a device id; otherwise the
-exit code is 1. The G1 driver environment is Python 3.11.
+It creates no publisher on any command topic and reads the FSM only through
+GetFsmId RPC requests. ``ok`` needs, for all three streams, valid samples, at
+least two of them, and no age above 100 ms (the age the driver accepts) after
+the first; plus an FSM id and a device id. Otherwise the exit code is 1. The G1
+driver environment is Python 3.11.
 """
 
 from __future__ import annotations
@@ -89,14 +93,17 @@ class _Stream:
 
     def report(self, start_ns: int, end_ns: int) -> dict:
         with self._lock:
-            window_s = max(end_ns - start_ns, 1) / 1e9
             if self._count == 0:
-                return {"rate_hz": 0.0, "max_age_ms": None, "valid": False}
-            oldest_ns = max(self._max_gap_ns, self._first_ns - start_ns, end_ns - self._last_ns)
+                return {"rate_hz": 0.0, "max_age_ms": None, "valid": False, "first_sample_ms": None}
+            # Discovery delays the first sample; ages and the rate count only from there on.
+            span_ns = self._last_ns - self._first_ns
+            rate_hz = (self._count - 1) / (span_ns / 1e9) if self._count > 1 and span_ns > 0 else 0.0
+            oldest_ns = max(self._max_gap_ns, end_ns - self._last_ns)
             return {
-                "rate_hz": round(self._count / window_s, 2),
+                "rate_hz": round(rate_hz, 2),
                 "max_age_ms": round(oldest_ns / 1e6, 1),
                 "valid": self._invalid == 0,
+                "first_sample_ms": round((self._first_ns - start_ns) / 1e6, 1),
             }
 
 
@@ -139,7 +146,7 @@ def run(args, *, clock: Callable[[], int], sleep: Callable[[float], None]) -> di
     report["device_id"] = device_identity(args.iface, args.body_ip, args.arp_path)
     report["ok"] = (
         all(
-            report[key]["valid"] and report[key]["max_age_ms"] is not None
+            report[key]["valid"] and report[key]["rate_hz"] > 0
             and report[key]["max_age_ms"] <= _MAX_AGE_MS
             for key, _ in _STREAMS
         )

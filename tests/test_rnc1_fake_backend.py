@@ -157,12 +157,29 @@ def test_fake_backend_fault_injection_paths(env, expected):
 
 @pytest.mark.parametrize(
     "env",
-    [{"UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S": "soon"}, {"UNITREE_G1_FAKE_FAIL_WRITES_AFTER": "-1"}],
+    [
+        {"UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S": "soon"},
+        {"UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S": "inf"},
+        {"UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S": "1e300"},
+        {"UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S": "nan"},
+        {"UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S": "-0.5"},
+        {"UNITREE_G1_FAKE_FAIL_WRITES_AFTER": "-1"},
+        {"UNITREE_G1_FAKE_FAIL_WRITES_AFTER": "2.5"},
+    ],
+    ids=lambda env: "=".join(*env.items()),
 )
 def test_fake_backend_invalid_fault_injection_faults_at_init(env):
     rig = FakeRig(**env)
     (key, value), = env.items()
     assert rig.status["fault"] == f"fake_config_invalid:{key}={value}"
+    rig.tick(100)
+    assert rig.status["fault"] == f"fake_config_invalid:{key}={value}"  # no controller, no other fault
+
+
+def test_fake_backend_accepts_a_large_finite_drop_delay():
+    rig = FakeRig(UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S="86400")
+    rig.tick(100)
+    assert (rig.status["state"], rig.status["fault"]) == ("HOLDING", None)
 
 
 # -- the simulation itself -------------------------------------------------------------

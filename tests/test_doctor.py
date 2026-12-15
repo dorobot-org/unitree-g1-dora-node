@@ -12,7 +12,7 @@ from unitree_g1_node.g1_23dof_dex1 import BODY_MOTOR_INDICES
 MS = 1_000_000
 TOPICS = ("rt/lowstate", "rt/dex1/left/state", "rt/dex1/right/state")
 MAC = "aa:bb:cc:00:11:22"
-STREAM_KEYS = {"rate_hz", "max_age_ms", "valid"}
+STREAM_KEYS = {"rate_hz", "max_age_ms", "valid", "first_sample_ms"}
 
 
 @pytest.fixture
@@ -30,10 +30,20 @@ def arp(tmp_path):
     return path
 
 
-def run(sdk, capsys, arp, *, every_ms, extra=(), seconds="0.5", make=None):
-    """Run the doctor on a test clock; each topic in ``every_ms`` gets a sample at that period."""
+def run(sdk, capsys, arp, *, every_ms, extra=(), seconds="0.5", make=None, first_ms=None, gaps=None):
+    """Run the doctor on a test clock; each topic in ``every_ms`` gets a sample at that period.
+
+    ``first_ms[topic]`` delays a topic's first sample (DDS discovery); ``gaps[topic] = (a, b)``
+    drops its samples for a < elapsed ms < b.
+    """
     clock = Clock(1_000 * MS)
     start = clock()
+    first_ms, gaps = first_ms or {}, gaps or {}
+
+    def due(topic, period, elapsed):
+        begin = first_ms.get(topic, 0)
+        low, high = gaps.get(topic, (0, 0))
+        return elapsed >= begin and (elapsed - begin) % period == 0 and not low < elapsed < high
 
     def sleep(seconds_):
         step_ms = round(seconds_ * 1000)
@@ -41,7 +51,7 @@ def run(sdk, capsys, arp, *, every_ms, extra=(), seconds="0.5", make=None):
             clock.advance(1)
             elapsed = (clock() - start) // MS
             for topic, period in every_ms.items():
-                if elapsed % period == 0:
+                if due(topic, period, elapsed):
                     sdk.deliver(topic, (make or message)(sdk, topic))
 
     argv = ["--iface", "fake0", "--seconds", seconds, "--json", "--arp-path", str(arp), *extra]
@@ -73,6 +83,7 @@ def test_doctor_is_read_only_and_reports_freshness(sdk, capsys, arp):
         assert report[key]["valid"] is True
         assert report[key]["rate_hz"] == pytest.approx(100, abs=2)
         assert report[key]["max_age_ms"] == pytest.approx(10, abs=1)
+        assert report[key]["first_sample_ms"] == pytest.approx(10, abs=1)
     assert report["fsm_id"] == 500
     assert report["device_id"] == f"g1-mac:{MAC}"
     assert report["ok"] is True and code == 0
@@ -82,9 +93,42 @@ def test_doctor_is_read_only_and_reports_freshness(sdk, capsys, arp):
 def test_doctor_fails_when_dex1_missing(sdk, capsys, arp):
     code, report = run(sdk, capsys, arp, every_ms={"rt/lowstate": 10, "rt/dex1/left/state": 10})
     assert report["lowstate"]["valid"] is True and report["dex1_left"]["valid"] is True
-    assert report["dex1_right"] == {"rate_hz": 0.0, "max_age_ms": None, "valid": False}
+    assert report["dex1_right"] == {"rate_hz": 0.0, "max_age_ms": None, "valid": False, "first_sample_ms": None}
     assert report["ok"] is False and code == 1
     assert_read_only(sdk)
+
+
+def test_doctor_does_not_count_discovery_as_staleness(sdk, capsys, arp):
+    every = {topic: 10 for topic in TOPICS}
+    code, report = run(sdk, capsys, arp, every_ms=every, first_ms={topic: 300 for topic in TOPICS})
+    for key in ("lowstate", "dex1_left", "dex1_right"):
+        assert report[key]["first_sample_ms"] == pytest.approx(300, abs=1)
+        assert report[key]["max_age_ms"] == pytest.approx(10, abs=1)
+        assert report[key]["rate_hz"] == pytest.approx(100, abs=2)
+    assert report["ok"] is True and code == 0
+
+
+@pytest.mark.parametrize("gap", [(300, 420), (390, 500)], ids=["between-samples", "at-the-end"])
+def test_doctor_fails_on_a_gap_after_the_first_sample(sdk, capsys, arp, gap):
+    every = {topic: 10 for topic in TOPICS}
+    code, report = run(
+        sdk, capsys, arp, every_ms=every, first_ms={topic: 300 for topic in TOPICS}, gaps={"rt/lowstate": gap},
+    )
+    assert report["lowstate"]["valid"] is True
+    assert report["lowstate"]["max_age_ms"] > 100
+    assert report["dex1_left"]["max_age_ms"] == pytest.approx(10, abs=1)
+    assert report["ok"] is False and code == 1
+
+
+def test_doctor_with_a_single_sample_is_not_ok(sdk, capsys, arp):
+    every = {topic: 10 for topic in TOPICS}
+    every["rt/dex1/right/state"] = 1000  # only the sample at 495 ms arrives
+    code, report = run(sdk, capsys, arp, every_ms=every, first_ms={"rt/dex1/right/state": 495})
+    right = report["dex1_right"]
+    assert right["first_sample_ms"] == pytest.approx(495, abs=1)
+    assert right["max_age_ms"] == pytest.approx(5, abs=1) and right["valid"] is True
+    assert right["rate_hz"] == 0.0  # one sample shows no rate, so the stream is not shown to be steady
+    assert report["ok"] is False and code == 1
 
 
 @pytest.mark.parametrize(

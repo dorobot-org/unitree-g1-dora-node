@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -54,6 +55,9 @@ _ID_HISTORY = 1024
 _TELEMETRY_GRACE_NS = 1500 * _MS
 _RECOVER_FRESH_NS = 500 * _MS
 _ERROR_LOG_INTERVAL_NS = 5000 * _MS
+# Bounds for the fake backend's fault injection (a week; a billion writes).
+_FAKE_DROP_MAX_S = 7 * 24 * 3600.0
+_FAKE_FAIL_WRITES_MAX = 1_000_000_000
 # Never recoverable, like an init fault: the device under the driver is not the one it froze.
 _DEVICE_CHANGED = "device_changed"
 _VOLATILE_KEYS = frozenset({"ts_ns", "device_age_ms"})
@@ -750,14 +754,14 @@ class Rnc1G1Node:
             send_output("imu_state", pa.array(imu, type=pa.float32()), metadata)
 
 
-def _fake_injection(env, key: str, parse) -> tuple[object, str | None]:
-    """Parse an optional fault-injection value; return (value, init fault)."""
+def _fake_injection(env, key: str, parse, upper: float) -> tuple[object, str | None]:
+    """Parse an optional fault-injection value in [0, upper]; return (value, init fault)."""
     raw = env.get(key)
     if raw is None:
         return None, None
     try:
         value = parse(raw)
-        if value < 0 or value != value:
+        if not (math.isfinite(value) and 0 <= value <= upper):
             raise ValueError(raw)
     except ValueError:
         return None, f"fake_config_invalid:{key}={raw}"
@@ -804,8 +808,12 @@ def build_node(environ=None, *, clock: Callable[[], int] = time.monotonic_ns) ->
         backend_kind = "fake"
         fake_id = f"fake:{env.get('UNITREE_G1_FAKE_DEVICE', 'g1-r0')}"
         identity = lambda: fake_id  # noqa: E731
-        drop_s, drop_fault = _fake_injection(env, "UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S", float)
-        fail_after, fail_fault = _fake_injection(env, "UNITREE_G1_FAKE_FAIL_WRITES_AFTER", int)
+        drop_s, drop_fault = _fake_injection(
+            env, "UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S", float, _FAKE_DROP_MAX_S,
+        )
+        fail_after, fail_fault = _fake_injection(
+            env, "UNITREE_G1_FAKE_FAIL_WRITES_AFTER", int, _FAKE_FAIL_WRITES_MAX,
+        )
         init_fault = init_fault or drop_fault or fail_fault
         if drop_fault is None and fail_fault is None:
             from ._arm_sdk import ArmSdkDex1Controller
@@ -830,7 +838,7 @@ def build_node(environ=None, *, clock: Callable[[], int] = time.monotonic_ns) ->
             controller = None
             init_fault = f"backend_init_failed: {exc}"
         if controller is not None:
-            fsm_sample, on_close = _start_fsm_poller()
+            fsm_sample, on_close = _start_fsm_poller(clock)
     else:
         init_fault = f"backend_invalid:{backend}"
         identity = lambda: None  # noqa: E731
@@ -848,12 +856,15 @@ def build_node(environ=None, *, clock: Callable[[], int] = time.monotonic_ns) ->
     )
 
 
-def _start_fsm_poller():
-    """Poll GetFsmId in the background; without it every hardware grant is ``fsm_unavailable``."""
+def _start_fsm_poller(clock: Callable[[], int]):
+    """Poll GetFsmId in the background, stamped with the node's clock.
+
+    Without it every hardware grant is ``fsm_unavailable``.
+    """
     try:
         from ._fsm_reader import FsmPoller, FsmReader  # noqa: PLC0415
 
-        poller = FsmPoller(FsmReader())
+        poller = FsmPoller(FsmReader(), clock=clock)
         poller.start()
     except Exception:  # noqa: BLE001
         logger.exception("FSM reader init failed; grants are rejected as fsm_unavailable")

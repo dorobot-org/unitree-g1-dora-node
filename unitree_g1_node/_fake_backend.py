@@ -17,6 +17,7 @@ surface as ``DdsArmSdkBackend`` (``ramp_weight``, ``read``, ``write``,
 A tick that reads without writing continues the last command at the last
 weight, as the robot does when arm_sdk goes quiet; after a hand-back that
 weight is 0, so the arms settle at the stand pose.
+So ``read()`` also advances one simulation step whenever nothing was written since the previous read.
 
 The stand pose is ``_lowcmd.STAND_READY_POSE`` mapped through
 ``BODY_MOTOR_INDICES``, with both grippers open.
