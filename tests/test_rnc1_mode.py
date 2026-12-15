@@ -450,6 +450,14 @@ def test_action_ages_from_capture_until_applied(age_ms, applied):
     assert rig.status["state"] == ("RUNNING" if applied else "HOLDING")
 
 
+@pytest.mark.parametrize("age_ms, kept", [(100, True), (101, False), (-50, True), (-51, False)])
+def test_action_freshness_checked_on_receipt(age_ms, kept):
+    rig = Rig()
+    rig.grant("g-1")
+    action(rig, "g-1", age_ms=age_ms)
+    assert (rig.node._pending is not None) == kept
+
+
 def test_stale_future_or_non_monotonic_action_dropped():
     rig = Rig()
     rig.grant("g-1")

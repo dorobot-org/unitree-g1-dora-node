@@ -386,6 +386,53 @@ def test_estop_history_outlives_a_thousand_stops():
     assert rig.arm.attempts == 0  # the overlay is idle throughout
 
 
+def test_ignored_release_id_cannot_be_reused():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    rig.estop("e-1")
+    assert rig.release("r-x", "e-other")["state"] == "ESTOPPED"  # mismatched: ignored
+    epoch = rig.status["epoch"]
+    status = rig.release("r-x", "e-1")  # the same release id, now matching: still ignored
+    assert (status["state"], status["release_id"], status["epoch"]) == ("ESTOPPED", None, epoch)
+    assert rig.release("r-y", "e-1")["state"] == "HOLDING"
+
+
+def test_evicted_estop_replay_with_an_ignored_release_cannot_clear_a_genuine_stop():
+    # The reviewer's probe: e-a is replaced while latched and its release is ignored.
+    rig = SafetyRig()
+    rig.estop("e-a")
+    rig.estop("e-b")
+    rig.release("r-x", "e-a")  # ignored, but its id is remembered
+    rig.release("r-b", "e-b")
+    for i in range(rnc1._ID_HISTORY):  # e-a is evicted from the estop history
+        rig.send("estop", {"id": f"s-{i}", "reason": "op"})
+    rig.release("r-y", f"s-{rnc1._ID_HISTORY - 1}")
+    rig.estop("e-genuine")
+    epoch = rig.status["epoch"]
+    rig.estop("e-a")  # an evicted id counts as new again and names the latch
+    assert rig.status["estop_id"] == "e-a"
+    status = rig.release("r-x", "e-a")  # the replayed release is still recognised
+    assert (status["state"], status["epoch"]) == ("ESTOPPED", epoch)
+    assert rig.arm.attempts == 0
+
+
+def test_estop_latches_before_recording_history():
+    rig = SafetyRig()
+    seen = []
+
+    class Recorder:
+        def __contains__(self, item):
+            return False
+
+        def add(self, item, result=None):
+            seen.append((rig.node.status()["state"], rig.node.status()["epoch"]))
+
+    epoch = rig.status["epoch"]
+    rig.node._estop_ids = Recorder()
+    rig.estop("e-1")
+    assert seen == [("ESTOPPED", epoch + 1)]
+
+
 def test_recent_ids_are_bounded_fifo():
     ids = rnc1._RecentIds(rnc1._ID_HISTORY)
     assert rnc1._ID_HISTORY >= 1024

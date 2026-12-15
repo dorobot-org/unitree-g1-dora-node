@@ -49,8 +49,11 @@ _FSM_MAX_AGE_NS = 1000 * _MS
 # follows an accepted action, so holds keep the arm_sdk weight constant.
 _RAMP_STEP_NS = 20 * _MS
 _RECENT_IDS = 64
-# Stop and release ids are remembered longer: a replay older than this many stops
-# (or effective releases) is no longer recognised.
+# Stop and release ids are remembered longer (FIFO). Eviction still permits one
+# thing: a replayed estop more than this many stop ids old counts as new and, while
+# latched, names the latch. Clearing that latch with a replayed release further
+# needs the release id to be more than this many valid release ids old and the
+# estop id to be absent from the last this-many effectively released estop ids.
 _ID_HISTORY = 1024
 _TELEMETRY_GRACE_NS = 1500 * _MS
 _RECOVER_FRESH_NS = 500 * _MS
@@ -170,7 +173,7 @@ class Rnc1G1Node:
         self._estop_id: str | None = None
         self._estop_reason: str | None = None
         self._estop_ids = _RecentIds(_ID_HISTORY)
-        # Stops that already had an effective release, and the release ids used.
+        # Stops that already had an effective release, and every valid release id seen.
         self._released_estop_ids = _RecentIds(_ID_HISTORY)
         self._release_ids = _RecentIds(_ID_HISTORY)
         self._release_id: str | None = None
@@ -357,13 +360,13 @@ class Rnc1G1Node:
         # A stop always latches at once, even when its payload is malformed.
         estop_id = _valid_id(message)
         fresh_id = estop_id is not None and estop_id not in self._estop_ids
-        if estop_id is not None:
-            self._estop_ids.add(estop_id)
         newly = not self._estopped
         if newly:
             self._estopped = True
             self._bump_epoch()
             self._drop_grant()
+        if estop_id is not None:
+            self._estop_ids.add(estop_id)
         # Unlatched, any stop (even a replay) names the latch. While latched only a
         # never-seen id replaces it, so a replayed old stop cannot bring back an id
         # whose release is also being replayed.
@@ -444,17 +447,18 @@ class Rnc1G1Node:
             logger.warning("ignoring release without a JSON object string id")
             return
         estop_id = message.get("estop_id")
+        reused = release_id in self._release_ids
+        self._release_ids.add(release_id)  # every valid release id, effective or not
         if (
             not self._estopped or self._fault is not None
             or not isinstance(estop_id, str) or estop_id != self._estop_id
-            or estop_id in self._released_estop_ids or release_id in self._release_ids
+            or estop_id in self._released_estop_ids or reused
         ):
-            # Only the current latch can be released, once, never in FAULT, and a
-            # release id works only once: replays of old releases are ignored.
+            # Only the current latch can be released, once, never in FAULT, and only
+            # by a release id received for the first time: replays are ignored.
             logger.info("ignoring release %s for estop %r", release_id, estop_id)
             return
         self._released_estop_ids.add(estop_id)
-        self._release_ids.add(release_id)
         self._release_id = release_id
         self._estopped = False
         self._bump_epoch()
