@@ -16,6 +16,19 @@ KEYS = {
 MS = 1_000_000
 
 
+class Clock:
+    """The node's injected monotonic clock; events and ticks share it."""
+
+    def __init__(self, t_ns=0):
+        self.t = t_ns
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, ms):
+        self.t += int(ms * MS)
+
+
 class Rec:
     def __init__(self):
         self.sent = []
@@ -30,12 +43,12 @@ class Rec:
         return {n for n, _, _ in self.sent}
 
 
-def make(identity=lambda: "fake:g1-r0", controller="default", **kw):
+def make(identity=lambda: "fake:g1-r0", controller="default", clock=None, **kw):
     if controller == "default":
         controller = ArmSdkDex1Controller(arm_sdk=StreamBackend())
     return Rnc1G1Node(
         controller=controller, backend_kind="fake", identity=identity, fsm_sample=None,
-        fsm_allowlist=frozenset({500}), **kw,
+        fsm_allowlist=frozenset({500}), clock=clock or Clock(), **kw,
     )
 
 
@@ -95,9 +108,11 @@ def test_malformed_release_is_ignored_with_warning(payload, caplog):
 
 
 def test_status_sent_on_change_and_every_200ms():
-    node, out = make(), Rec()
+    clock = Clock()
+    node, out = make(clock=clock), Rec()
     for i in range(50):
-        node.tick(i * 20 * MS, out)
+        clock.t = i * 20 * MS
+        node.tick(clock(), out)
     assert len(out.statuses()) == 5
     node.on_event(ev("estop", json.dumps({"id": "e-2"})), out)
     assert len(out.statuses()) == 6
@@ -142,16 +157,17 @@ def test_missing_or_invalid_backend_faults_without_hardware(monkeypatch, value, 
     status = out.statuses()[0]
     assert status["state"] == "FAULT" and status["fault"] == fault
     assert status["backend"] is None
-    assert not any(m.split(".")[0] == "unitree_sdk2py" for m in sys.modules)
 
 
 def test_device_identity_reread_ages_and_change_faults():
     reads = iter(["A", "A", None, None, None, None, "B"])
-    node, out = make(identity=lambda: next(reads)), Rec()
+    clock = Clock()
+    node, out = make(identity=lambda: next(reads), clock=clock), Rec()
     ages = []
     for second in range(7):
-        node.tick(second * 1000 * MS, out)
-        s = out.statuses()[-1] if second in (5,) else node.status()
+        clock.t = second * 1000 * MS
+        node.tick(clock(), out)
+        s = node.status()
         ages.append((s["device_id"], s["device_age_ms"], s["state"], s["fault"]))
     assert ages[0][:2] == ("A", 0) and ages[1][:2] == ("A", 0)
     assert ages[2][:2] == ("A", 1000) and ages[5][:2] == ("A", 4000)

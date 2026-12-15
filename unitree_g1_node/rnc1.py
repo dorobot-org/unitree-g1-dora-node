@@ -1,7 +1,11 @@
-"""RNC/1 mode of the G1 driver: inputs, ``robot_status``, required backend, device id.
+"""RNC/1 mode of the G1 driver.
 
-Selected with ``UNITREE_G1_RNC1=1``. Control epochs, grants and stop/fault
-semantics are layered onto :class:`Rnc1G1Node` by later tasks.
+Selected with ``UNITREE_G1_RNC1=1``. The node publishes ``robot_status``,
+requires an explicit backend, re-reads the device id, and owns the control
+epoch: grants (``mode: "arm_sdk"``), revoke, gate takeover (``claim``) and the
+explicit hand-back (``mode: None``). Every request is bound to the epoch it was
+issued in, and an accepted event adds exactly one to the epoch. Stop/fault
+semantics (freeze, release matching, FAULT recovery) are layered on by Task 3.
 """
 
 from __future__ import annotations
@@ -11,18 +15,29 @@ import logging
 import os
 import time
 import uuid
-from typing import Any, Callable, NamedTuple
+from collections import OrderedDict
+from typing import Callable, NamedTuple
 
 import numpy as np
 import pyarrow as pa
 
 from ._identity import device_identity
+from .g1_23dof_dex1 import _JOINT_MAX, _JOINT_MIN, SafetyGuard
 
 logger = logging.getLogger("unitree_g1_node.rnc1")
 
 _STATUS_INTERVAL_NS = 200_000_000
 _IDENTITY_INTERVAL_NS = 1_000_000_000
 _MAX_DELTA_CEILING = 0.08
+_MS = 1_000_000
+_ACTION_MAX_AGE_NS = 100 * _MS
+_MAX_FUTURE_SKEW_NS = 50 * _MS
+_MODE_TTL_NS = 2000 * _MS
+_FSM_MAX_AGE_NS = 1000 * _MS
+# One 50 Hz tick. The ramp-in clock advances by this on every tick that
+# follows an accepted action, so holds keep the arm_sdk weight constant.
+_RAMP_STEP_NS = 20 * _MS
+_RECENT_IDS = 64
 _VOLATILE_KEYS = frozenset({"ts_ns", "device_age_ms"})
 _IGNORED_PORTS = frozenset({"cmd_request", "xr_gesture"})
 _HANDLED_PORTS = frozenset(
@@ -33,6 +48,27 @@ _HANDLED_PORTS = frozenset(
 class FsmSample(NamedTuple):
     fsm_id: int | None
     ts_ns: int
+
+
+class _Action(NamedTuple):
+    target: np.ndarray
+    accepted_ns: int
+
+
+class _RecentIds:
+    """The results of the most recent ``size`` ids, in first-seen order."""
+
+    def __init__(self, size: int):
+        self._size = size
+        self._items: OrderedDict[str, str] = OrderedDict()
+
+    def __contains__(self, item: str) -> bool:
+        return item in self._items
+
+    def add(self, item: str, result: str) -> None:
+        self._items[item] = result
+        while len(self._items) > self._size:
+            self._items.popitem(last=False)
 
 
 def _json_object(event: dict) -> dict | None:
@@ -49,6 +85,33 @@ def _json_object(event: dict) -> dict | None:
 def _valid_id(message: dict | None) -> str | None:
     item = None if message is None else message.get("id")
     return item if isinstance(item, str) and item.strip() else None
+
+
+def _is_int(value) -> bool:
+    return type(value) is int
+
+
+def _mode_fields_valid(message: dict) -> bool:
+    return (
+        "mode" in message and message["mode"] in ("arm_sdk", None)
+        and _is_int(message.get("epoch"))
+        and isinstance(message.get("boot_id"), str)
+        and _is_int(message.get("issued_ns"))
+    )
+
+
+def _action_valid(metadata: dict, value) -> bool:
+    """The vendor stream's frame rules (node.py ``_on_action_joint``), without the lease."""
+    source = metadata.get("source_id")
+    return (
+        isinstance(source, str) and bool(source)
+        and isinstance(metadata.get("calibration_id"), str)
+        and metadata.get("tracking_state") in ("OK", "DEGRADED", "LOST")
+        and _is_int(metadata.get("capture_monotonic_ns"))
+        and _is_int(metadata.get("capture_utc_ns"))
+        and isinstance(value, pa.Array) and value.type == pa.float32()
+        and len(value) == 25 and not value.null_count
+    )
 
 
 class Rnc1G1Node:
@@ -84,6 +147,22 @@ class Rnc1G1Node:
         self._epoch = 0
         self._clamp_ticks = 0
 
+        self._mode: str | None = None
+        self._mode_id: str | None = None
+        self._mode_reject: dict | None = None
+        self._grant_id: str | None = None
+        self._claim_id: str | None = None
+        self._handback_id: str | None = None
+        self._mode_results = _RecentIds(_RECENT_IDS)
+        self._claims = _RecentIds(_RECENT_IDS)
+
+        self._guard: SafetyGuard | None = None
+        self._pending: _Action | None = None
+        self._last_capture_ns = 0
+        self._release_floor_ns = 0  # raised by Task 3's release
+        self._last_accept_ns: int | None = None
+        self._ramp_ns = 0
+
         self._device_id: str | None = None
         self._device_seen_ns: int | None = None
         self._next_identity_ns: int | None = None
@@ -100,6 +179,12 @@ class Rnc1G1Node:
             return "FAULT"
         if self._estopped:
             return "ESTOPPED"
+        if (
+            self._mode == "arm_sdk" and self._grant_id is not None
+            and self._last_accept_ns is not None
+            and self._now_ns - self._last_accept_ns <= _ACTION_MAX_AGE_NS
+        ):
+            return "RUNNING"
         return "HOLDING"
 
     def status(self) -> dict:
@@ -109,12 +194,12 @@ class Rnc1G1Node:
         )
         return {
             "state": self.state,
-            "mode": None,
-            "mode_id": None,
-            "mode_reject": None,
-            "grant_id": None,
+            "mode": self._mode,
+            "mode_id": self._mode_id,
+            "mode_reject": self._mode_reject,
+            "grant_id": self._grant_id,
             "epoch": self._epoch,
-            "claim_id": None,
+            "claim_id": self._claim_id,
             "recover_token": None,
             "estop_id": self._estop_id,
             "release_id": self._release_id,
@@ -154,34 +239,261 @@ class Rnc1G1Node:
         port = event.get("id")
         if port in _IGNORED_PORTS or port not in _HANDLED_PORTS:
             return
-        if port == "tick":
-            self.tick(self._clock(), send_output)
-            return
         now_ns = self._clock()
+        if port == "tick":
+            self.tick(now_ns, send_output)
+            return
         self._now_ns = now_ns
+        if port == "action_joint":
+            # Accepted actions are applied, and their status published, on the next tick.
+            self._on_action(event, now_ns)
+            return
+        message = _json_object(event)
+        resend = False
         if port == "estop":
-            # A stop always takes effect, even when its payload is malformed.
-            message = _json_object(event)
-            self._estopped = True
-            self._estop_id = _valid_id(message)
-            if self._estop_id is None:
-                logger.warning("estop payload has no usable id; latched without one")
-            reason = None if message is None else message.get("reason")
-            self._estop_reason = reason if isinstance(reason, str) else None
+            self._on_estop(message)
         elif port == "release":
-            release_id = _valid_id(_json_object(event))
-            if release_id is None:
-                logger.warning("ignoring release without a JSON object string id")
-            else:
-                self._release_id = release_id
-        # action_joint, mode, revoke and claim are handled by later tasks.
-        self._publish_status(send_output, now_ns)
+            self._on_release(message)
+        elif port == "mode":
+            resend = self._on_mode(message, now_ns)
+        elif port == "revoke":
+            self._on_revoke(message)
+        elif port == "claim":
+            self._on_claim(message)
+        self._publish_status(send_output, now_ns, force=resend)
 
     def tick(self, now_ns: int, send_output) -> None:
         self._now_ns = now_ns
         self._read_identity(now_ns)
-        self._publish_telemetry(send_output)
+        telemetry = self._read_telemetry()
+        self._actuate(now_ns, telemetry)
+        self._publish_telemetry(send_output, telemetry)
         self._publish_status(send_output, now_ns)
+
+    # -- epoch, grant and stop bookkeeping -------------------------------------
+
+    def _bump_epoch(self) -> None:
+        self._epoch += 1
+
+    def _drop_grant(self) -> None:
+        """Stop following the current grant. The caller accounts for the epoch."""
+        self._grant_id = None
+        self._guard = None
+        self._pending = None
+        self._last_accept_ns = None
+
+    def _on_estop(self, message: dict | None) -> None:
+        # A stop always takes effect, even when its payload is malformed.
+        if not self._estopped:
+            self._estopped = True
+            self._bump_epoch()
+            self._drop_grant()
+        self._estop_id = _valid_id(message)
+        if self._estop_id is None:
+            logger.warning("estop payload has no usable id; latched without one")
+        reason = None if message is None else message.get("reason")
+        self._estop_reason = reason if isinstance(reason, str) else None
+
+    def _on_release(self, message: dict | None) -> None:
+        release_id = _valid_id(message)
+        if release_id is None:
+            logger.warning("ignoring release without a JSON object string id")
+            return
+        self._release_id = release_id
+        if self._estopped:
+            # Task 3 matches release.estop_id to the current latch.
+            self._estopped = False
+            self._bump_epoch()
+
+    def _on_claim(self, message: dict | None) -> None:
+        claim_id = _valid_id(message)
+        if claim_id is None:
+            logger.warning("ignoring claim without a JSON object string id")
+            return
+        if claim_id in self._claims:
+            return
+        self._claims.add(claim_id, "claimed")
+        # A takeover only revokes: mode, latch, fault and weight are unchanged.
+        self._bump_epoch()
+        self._drop_grant()
+        self._claim_id = claim_id
+
+    def _on_revoke(self, message: dict | None) -> None:
+        grant_id = None if message is None else message.get("grant_id")
+        if _valid_id(message) is None or not isinstance(grant_id, str):
+            logger.warning("ignoring revoke without string id and grant_id")
+            return
+        if self._grant_id is None or grant_id != self._grant_id:
+            return
+        # Hold the current command: weight and mode stay as they are.
+        self._drop_grant()
+        self._bump_epoch()
+
+    def _on_mode(self, message: dict | None, now_ns: int) -> bool:
+        """Handle a mode request; return True to re-send the status unchanged."""
+        request_id = _valid_id(message)
+        if request_id is None:
+            logger.warning("ignoring malformed mode request without a usable id")
+            return False
+        if request_id in self._mode_results:
+            return True
+        reason = self._evaluate_mode(message, request_id, now_ns)
+        self._mode_results.add(request_id, reason or "accepted")
+        if reason is not None:
+            self._mode_reject = {"id": request_id, "reason": reason}
+        return False
+
+    def _evaluate_mode(self, message: dict, request_id: str, now_ns: int) -> str | None:
+        """Apply the request and return None, or return the reject reason."""
+        if not _mode_fields_valid(message):
+            return "malformed"
+        if message["boot_id"] != self._boot_id:
+            return "stale_boot"
+        if message["epoch"] != self._epoch:
+            return "stale_epoch"
+        issued_ns = message["issued_ns"]
+        if now_ns - issued_ns > _MODE_TTL_NS or issued_ns - now_ns > _MAX_FUTURE_SKEW_NS:
+            return "expired"
+        if self._estopped:
+            return "estopped"
+        if self._fault is not None:
+            return "fault"
+        if self._mode == "releasing":
+            return "releasing"
+        if message["mode"] is None:
+            self._hand_back(request_id)
+            return None
+        return self._grant(request_id, now_ns)
+
+    def _grant(self, request_id: str, now_ns: int) -> str | None:
+        reason = self._grant_blocker(now_ns)
+        if reason is not None:
+            return reason
+        if self._mode is None:
+            try:
+                self._controller.enable("arm_sdk", self._ramp_ns)
+            except RuntimeError as exc:
+                logger.warning("arm_sdk enable refused: %s", exc)
+                return "telemetry_unavailable"
+            self._mode = "arm_sdk"
+        # Re-granting while already in arm_sdk keeps the current weight.
+        self._bump_epoch()
+        self._drop_grant()
+        self._grant_id = self._mode_id = request_id
+        self._guard = SafetyGuard(
+            max_delta_rad_per_tick=self._max_delta_rad,
+            watchdog_timeout_ms=_ACTION_MAX_AGE_NS // _MS,
+        )
+        return None
+
+    def _grant_blocker(self, now_ns: int) -> str | None:
+        if self._controller is None:
+            return "backend_unavailable"
+        if self._device_id is None:
+            return "device_unidentified"
+        if self._read_telemetry() is None:
+            return "telemetry_unavailable"
+        if self._backend != "hardware":
+            return None
+        if not self._fsm_allowlist:
+            return "fsm_allowlist_empty"
+        sample = self._read_fsm()
+        if sample is None or sample.fsm_id is None or now_ns - sample.ts_ns > _FSM_MAX_AGE_NS:
+            return "fsm_unavailable"
+        if sample.fsm_id not in self._fsm_allowlist:
+            return f"fsm_not_allowed:{sample.fsm_id}"
+        return None
+
+    def _hand_back(self, request_id: str) -> None:
+        self._bump_epoch()
+        if self._mode is None:
+            self._mode_id = request_id
+            return
+        # From arm_sdk: revoke, then ramp out from the last written weight.
+        self._drop_grant()
+        self._mode = "releasing"
+        self._handback_id = request_id
+        self._controller.stop(immediate=False)
+        self._finish_handback_if_released()
+
+    def _finish_handback_if_released(self) -> None:
+        # The controller leaves `releasing` only after its last zero-weight write returned.
+        if self._mode != "releasing" or self._controller.releasing:
+            return
+        self._mode = None
+        self._mode_id = self._handback_id
+        self._handback_id = None
+        self._bump_epoch()
+
+    # -- actions and actuation --------------------------------------------------
+
+    def _may_follow(self) -> bool:
+        return (
+            self._grant_id is not None and self._mode == "arm_sdk"
+            and not self._estopped and self._fault is None
+        )
+
+    def _on_action(self, event: dict, now_ns: int) -> None:
+        metadata = event.get("metadata") or {}
+        if not self._may_follow() or metadata.get("grant_id") != self._grant_id:
+            return
+        value = event.get("value")
+        if not _action_valid(metadata, value):
+            logger.debug("dropping malformed action_joint frame")
+            return
+        if metadata["tracking_state"] != "OK":
+            return
+        capture_ns = metadata["capture_monotonic_ns"]
+        if capture_ns <= self._last_capture_ns or capture_ns <= self._release_floor_ns:
+            return
+        age_ns = now_ns - capture_ns
+        if age_ns > _ACTION_MAX_AGE_NS or -age_ns > _MAX_FUTURE_SKEW_NS:
+            return
+        self._last_capture_ns = capture_ns
+        self._last_accept_ns = now_ns
+        target = value.to_numpy(zero_copy_only=False).astype(np.float32)
+        self._pending = _Action(target, now_ns)
+
+    def _actuate(self, now_ns: int, telemetry) -> None:
+        if self._controller is None or self._mode is None:
+            return
+        pending, self._pending = self._pending, None
+        try:
+            if self._mode == "releasing":
+                self._controller.tick(self._ramp_ns)
+                self._finish_handback_if_released()
+            elif telemetry is None:
+                self._controller.hold_during_dropout(self._ramp_ns)
+            elif (
+                pending is not None and self._may_follow()
+                and now_ns - pending.accepted_ns <= _ACTION_MAX_AGE_NS
+            ):
+                self._follow(pending, now_ns, telemetry)
+            else:
+                self._controller.tick(self._ramp_ns)
+        except (RuntimeError, OSError):
+            # Task 3 turns a failed write into FAULT write_failed.
+            logger.exception("arm_sdk write failed")
+
+    def _follow(self, action: _Action, now_ns: int, telemetry) -> None:
+        target = action.target.copy()
+        target[:12] = telemetry.joints[:12]  # legs always track the measured pose
+        result = self._guard.filter_command(
+            target, self._controller.guard_reference(telemetry.joints),
+            tracking_state="OK", now_ns=now_ns, frame_ts_ns=action.accepted_ns,
+        )
+        applies = result.safety_state in ("ACTIVE", "CLAMPED") and (
+            self._controller.holding or result.reason != "workspace"
+        )
+        if not applies:
+            self._controller.tick(self._ramp_ns)
+            return
+        if result.reason in ("slew_limit", "joint_limit") and np.any(
+            np.abs(result.command_25 - np.clip(target, _JOINT_MIN, _JOINT_MAX)) > 1e-6
+        ):
+            self._clamp_ticks += 1
+        self._ramp_ns += _RAMP_STEP_NS
+        self._controller.apply(result.command_25, self._ramp_ns)
 
     def _read_identity(self, now_ns: int) -> None:
         if self._next_identity_ns is not None and now_ns < self._next_identity_ns:
@@ -206,14 +518,25 @@ class Rnc1G1Node:
         # Task 3 adds the grant revoke and epoch bump to fault entry.
         self._fault = "device_changed"
 
-    def _publish_telemetry(self, send_output) -> None:
+    def _read_telemetry(self):
         if self._controller is None:
-            return
+            return None
         try:
-            telemetry = self._controller.telemetry()
+            return self._controller.telemetry()
         except Exception:  # noqa: BLE001
             logger.exception("telemetry read failed")
-            return
+            return None
+
+    def _read_fsm(self) -> FsmSample | None:
+        if self._fsm_sample is None:
+            return None
+        try:
+            return self._fsm_sample()
+        except Exception:  # noqa: BLE001
+            logger.exception("FSM read failed")
+            return None
+
+    def _publish_telemetry(self, send_output, telemetry) -> None:
         if telemetry is None or telemetry.capture_monotonic_ns <= self._last_telemetry_ns:
             return
         self._last_telemetry_ns = telemetry.capture_monotonic_ns
