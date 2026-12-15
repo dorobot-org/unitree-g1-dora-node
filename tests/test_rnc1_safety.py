@@ -213,6 +213,68 @@ def test_fault_while_in_fault_keeps_first_reason_and_epoch():
     assert (status["fault"], status["epoch"]) == ("write_failed", epoch + 1)  # +1 is the latch only
 
 
+def test_telemetry_loss_while_latched_faults_at_once_then_recovers_by_token():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    rig.estop("e-1")
+    rig.tick(5)
+    assert rig.status["freeze"] == "confirmed"
+    epoch, attempts = rig.status["epoch"], rig.arm.attempts
+    rig.arm.connected = False
+    rig.tick()  # one missing reading: no dropout hold once latched
+    status = rig.status
+    assert (status["state"], status["fault"], status["freeze"]) == ("FAULT", "freeze_unconfirmed", "unconfirmed")
+    assert (status["epoch"], status["estop_id"]) == (epoch + 1, "e-1")
+    rig.tick(100)
+    assert rig.arm.attempts == attempts
+    rig.arm.connected = True
+    rig.lag(MEASURED_2)
+    assert rig.tick_until_recoverable() == TICKS_TO_RECOVERABLE
+    assert rig.arm.attempts == attempts
+    status = rig.estop("e-2", recover=rig.status["recover_token"])
+    assert (status["state"], status["fault"], status["freeze"]) == ("ESTOPPED", None, "confirmed")
+    assert rig.arm.attempts == attempts + 1
+    assert_frozen(rig.ok[-1:], MEASURED_2, 0.6)
+
+
+def test_telemetry_loss_after_release_keeps_the_unlatched_grace():
+    # The latched case above faults at once; unlatched dropouts (see also
+    # test_dropout_without_estop_holds_last_written_then_faults_after_1500ms) hold for 1.5 s.
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    rig.lag(MEASURED)
+    rig.estop("e-1")
+    rig.release("r-1", "e-1")
+    writes = len(rig.ok)
+    rig.arm.connected = False
+    for _ in range(74):
+        rig.tick()
+        assert rig.status["state"] == "HOLDING"
+    assert_frozen(rig.ok[writes:], MEASURED, 0.6)
+    assert len(rig.ok) == writes + 74
+    rig.tick()
+    assert rig.status["fault"] == "telemetry_lost"
+
+
+def test_reconfirm_without_fresh_telemetry_spends_token_and_writes_nothing():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    rig.arm.fail_next()
+    rig.tick()
+    rig.tick_until_recoverable()
+    token, epoch, attempts = rig.status["recover_token"], rig.status["epoch"], rig.arm.attempts
+    rig.arm.connected = False  # the reading taken by the re-confirmation is not fresh
+    status = rig.estop("e-1", recover=token)
+    assert (status["state"], status["fault"], status["freeze"]) == ("FAULT", "write_failed", "unconfirmed")
+    assert status["recover_token"] is None and status["recoverable"] is False
+    assert status["epoch"] == epoch + 1  # the latch only
+    assert rig.arm.attempts == attempts
+    rig.arm.connected = True
+    rig.estop("e-2", recover=token)
+    rig.tick(5)
+    assert rig.status["state"] == "FAULT" and rig.arm.attempts == attempts
+
+
 # -- release ----------------------------------------------------------------------
 
 
@@ -312,6 +374,28 @@ def test_write_failure_during_handback_keeps_mode_not_none():
     rig.tick(50)
     assert rig.arm.attempts == attempts
     assert all(s["mode"] is not None for s in rig.statuses()[sent - 1:])
+
+
+class NoRampBackend(RecBackend):
+    """A backend without a ramp weight: a hand-back stop writes immediately."""
+
+    ramp_weight = False
+
+
+def test_handback_stop_write_failure_faults():
+    rig = Rig(arm=NoRampBackend)
+    rig.grant("g-1")
+    rig.follow("g-1", 5)
+    epoch, attempts = rig.status["epoch"], rig.arm.attempts
+    rig.arm.fail_next()
+    rig.send("mode", request(rig, None, id="hb-1"))
+    status = rig.statuses()[-1]
+    assert rig.arm.attempts == attempts + 1
+    assert (status["state"], status["fault"], status["mode"]) == ("FAULT", "write_failed", "arm_sdk")
+    assert status["mode_reject"] == {"id": "hb-1", "reason": "interrupted:fault"}
+    assert status["epoch"] == epoch + 2  # the accepted hand-back, then the fault entry
+    rig.tick(50)
+    assert rig.arm.attempts == attempts + 1
 
 
 def test_init_fault_node_stays_up_and_rejects_mode():

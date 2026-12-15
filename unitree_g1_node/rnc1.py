@@ -551,7 +551,13 @@ class Rnc1G1Node:
         self._mode = "releasing"
         self._handback_id = request_id
         self._freeze = None
-        self._controller.stop(immediate=False)
+        try:
+            # Normally only arms the ramp-out; an immediate stop (no ramp weight) writes.
+            self._controller.stop(immediate=False)
+        except Exception:  # noqa: BLE001
+            logger.exception("hand-back stop write failed")
+            self._enter_fault("write_failed")
+            return
         self._finish_handback_if_released()
 
     def _finish_handback_if_released(self) -> None:
@@ -648,7 +654,10 @@ class Rnc1G1Node:
         """The dropout grace, and the fresh-telemetry window that makes a FAULT recoverable."""
         if telemetry is None:
             self._end_recovery_window()
-            if self._fault is None and now_ns - self._last_fresh_ns >= _TELEMETRY_GRACE_NS:
+            if self._estopped and self._freeze == "confirmed":
+                # Once latched there is no dropout hold: the freeze can no longer be confirmed.
+                self._enter_fault("freeze_unconfirmed")
+            elif self._fault is None and now_ns - self._last_fresh_ns >= _TELEMETRY_GRACE_NS:
                 self._enter_fault("telemetry_lost")
             return
         self._last_fresh_ns = now_ns
