@@ -730,10 +730,27 @@ class Rnc1G1Node:
             send_output("imu_state", pa.array(imu, type=pa.float32()), metadata)
 
 
-def build_node(environ=None) -> Rnc1G1Node:
+def _fake_injection(env, key: str, parse) -> tuple[object, str | None]:
+    """Parse an optional fault-injection value; return (value, init fault)."""
+    raw = env.get(key)
+    if raw is None:
+        return None, None
+    try:
+        value = parse(raw)
+        if value < 0 or value != value:
+            raise ValueError(raw)
+    except ValueError:
+        return None, f"fake_config_invalid:{key}={raw}"
+    return value, None
+
+
+def build_node(environ=None, *, clock: Callable[[], int] = time.monotonic_ns) -> Rnc1G1Node:
     """Build the RNC/1 node from environment variables.
 
     A missing or invalid backend constructs nothing and the node reports FAULT.
+    ``fake`` simulates the arm overlay in process and never imports unitree_sdk2py;
+    ``UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S`` and ``UNITREE_G1_FAKE_FAIL_WRITES_AFTER``
+    inject its faults.
     """
     env = os.environ if environ is None else environ
     backend = env.get("UNITREE_G1_BACKEND")
@@ -765,6 +782,16 @@ def build_node(environ=None) -> Rnc1G1Node:
         backend_kind = "fake"
         fake_id = f"fake:{env.get('UNITREE_G1_FAKE_DEVICE', 'g1-r0')}"
         identity = lambda: fake_id  # noqa: E731
+        drop_s, drop_fault = _fake_injection(env, "UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S", float)
+        fail_after, fail_fault = _fake_injection(env, "UNITREE_G1_FAKE_FAIL_WRITES_AFTER", int)
+        init_fault = init_fault or drop_fault or fail_fault
+        if drop_fault is None and fail_fault is None:
+            from ._arm_sdk import ArmSdkDex1Controller
+            from ._fake_backend import FakeArmSdkBackend
+
+            controller = ArmSdkDex1Controller(arm_sdk=FakeArmSdkBackend(
+                drop_telemetry_after_s=drop_s, fail_writes_after=fail_after, clock=clock,
+            ))
     elif backend == "hardware":
         backend_kind = "hardware"
         identity = lambda: device_identity(iface, body_ip)  # noqa: E731
@@ -792,6 +819,7 @@ def build_node(environ=None) -> Rnc1G1Node:
         fsm_allowlist=allowlist,
         max_delta_rad=max_delta,
         init_fault=init_fault,
+        clock=clock,
     )
 
 
