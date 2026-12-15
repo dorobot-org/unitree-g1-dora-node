@@ -1664,6 +1664,10 @@ def main() -> None:
     intentional for the v1 cut: capability + verb conformance lands now
     and Mode A state-stream wiring follows in a separate task.
     """
+    if os.environ.get("UNITREE_G1_RNC1") == "1":
+        from .rnc1 import main as rnc1_main  # noqa: PLC0415
+
+        return rnc1_main()
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
     from ._arm_sdk import ArmSdkDex1Controller, DdsArmSdkBackend, LowCmdSimBackend
 

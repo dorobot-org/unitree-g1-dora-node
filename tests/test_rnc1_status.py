@@ -1,0 +1,146 @@
+import json
+import sys
+
+import pyarrow as pa
+import pytest
+
+from test_streaming_teleop import StreamBackend
+from unitree_g1_node._arm_sdk import ArmSdkDex1Controller
+from unitree_g1_node.rnc1 import Rnc1G1Node, build_node
+
+KEYS = {
+    "state", "mode", "mode_id", "mode_reject", "grant_id", "epoch", "claim_id",
+    "recover_token", "estop_id", "release_id", "estop_reason", "fault", "recoverable",
+    "freeze", "backend", "device_id", "device_age_ms", "boot_id", "limits", "ts_ns",
+}
+MS = 1_000_000
+
+
+class Rec:
+    def __init__(self):
+        self.sent = []
+
+    def __call__(self, name, value, metadata=None):
+        self.sent.append((name, value, metadata))
+
+    def statuses(self):
+        return [json.loads(v[0].as_py()) for n, v, _ in self.sent if n == "robot_status"]
+
+    def ports(self):
+        return {n for n, _, _ in self.sent}
+
+
+def make(identity=lambda: "fake:g1-r0", controller="default", **kw):
+    if controller == "default":
+        controller = ArmSdkDex1Controller(arm_sdk=StreamBackend())
+    return Rnc1G1Node(
+        controller=controller, backend_kind="fake", identity=identity, fsm_sample=None,
+        fsm_allowlist=frozenset({500}), **kw,
+    )
+
+
+def ev(port, text=None):
+    value = pa.array([text]) if text is not None else pa.array([], type=pa.string())
+    return {"type": "INPUT", "id": port, "value": value, "metadata": {}}
+
+
+def test_status_has_all_keys_and_estop_id_key_always_present():
+    node, out = make(), Rec()
+    node.tick(0, out)
+    first = out.statuses()[0]
+    assert set(first) == KEYS
+    assert first["estop_id"] is None and first["epoch"] == 0
+    assert first["claim_id"] is None and first["recover_token"] is None
+    assert first["limits"] == {"max_delta_rad": 0.08, "fsm_allowlist": [500], "clamp_ticks": 0}
+    assert first["recoverable"] is False and first["backend"] == "fake"
+
+
+def test_estop_echoes_id_and_release_records_id():
+    node, out = make(), Rec()
+    node.tick(0, out)
+    node.on_event(ev("estop", "e-1"), out)
+    assert out.statuses()[-1]["estop_id"] == "e-1"
+    assert out.statuses()[-1]["state"] == "ESTOPPED"
+    node.on_event(ev("release", json.dumps({"id": "r-1"})), out)
+    assert out.statuses()[-1]["release_id"] == "r-1"
+
+
+def test_status_sent_on_change_and_every_200ms():
+    node, out = make(), Rec()
+    for i in range(50):
+        node.tick(i * 20 * MS, out)
+    assert len(out.statuses()) == 5
+    node.on_event(ev("estop", "e-2"), out)
+    assert len(out.statuses()) == 6
+
+
+def test_ignores_cmd_request_and_emits_no_arp_outputs():
+    node, out = make(), Rec()
+    node.on_event(ev("cmd_request", "{}"), out)
+    node.on_event(ev("xr_gesture", "{}"), out)
+    node.tick(0, out)
+    assert out.ports() <= {"robot_status", "joint_state", "imu_state"}
+    assert len(out.statuses()) == 1
+
+
+def test_joint_state_published_without_mode_or_lease():
+    node, out = make(), Rec()
+    node.tick(0, out)
+    names = [n for n, _, _ in out.sent]
+    assert "joint_state" in names and "imu_state" in names
+    meta = next(m for n, _, m in out.sent if n == "joint_state")
+    assert meta["source_id"] == "fake:g1-r0"
+    assert {"capture_monotonic_ns", "capture_utc_ns"} <= set(meta)
+    joint = next(v for n, v, _ in out.sent if n == "joint_state")
+    assert len(joint) == 25 and joint.type == pa.float32()
+
+
+@pytest.mark.parametrize(
+    "value, fault",
+    [(None, "backend_unset"), ("Hardware", "backend_invalid:Hardware"), ("", "backend_invalid:")],
+)
+def test_missing_or_invalid_backend_faults_without_hardware(monkeypatch, value, fault):
+    class Block:
+        def find_spec(self, name, path=None, target=None):
+            if name.split(".")[0] == "unitree_sdk2py":
+                raise AssertionError("unitree_sdk2py must not be imported")
+
+    monkeypatch.setattr(sys, "meta_path", [Block(), *sys.meta_path])
+    env = {} if value is None else {"UNITREE_G1_BACKEND": value}
+    node = build_node(env)
+    out = Rec()
+    node.tick(0, out)
+    status = out.statuses()[0]
+    assert status["state"] == "FAULT" and status["fault"] == fault
+    assert status["backend"] is None
+    assert not any(m.split(".")[0] == "unitree_sdk2py" for m in sys.modules)
+
+
+def test_device_identity_reread_ages_and_change_faults():
+    reads = iter(["A", "A", None, None, None, None, "B"])
+    node, out = make(identity=lambda: next(reads)), Rec()
+    ages = []
+    for second in range(7):
+        node.tick(second * 1000 * MS, out)
+        s = out.statuses()[-1] if second in (5,) else node.status()
+        ages.append((s["device_id"], s["device_age_ms"], s["state"], s["fault"]))
+    assert ages[0][:2] == ("A", 0) and ages[1][:2] == ("A", 0)
+    assert ages[2][:2] == ("A", 1000) and ages[5][:2] == ("A", 4000)
+    assert all(a[2] != "FAULT" for a in ages[:6])
+    assert ages[6] == ("B", 0, "FAULT", "device_changed")
+
+
+def test_vendor_mode_main_unchanged_without_flag(monkeypatch):
+    import unitree_g1_node.node as node_mod
+
+    class Sentinel(Exception):
+        pass
+
+    def boom(*args, **kwargs):
+        raise Sentinel
+
+    monkeypatch.delenv("UNITREE_G1_RNC1", raising=False)
+    monkeypatch.setenv("UNITREE_G1_DISABLE_DDS", "1")
+    monkeypatch.setattr(node_mod, "UnitreeG1Node", boom)
+    with pytest.raises(Sentinel):
+        node_mod.main()
