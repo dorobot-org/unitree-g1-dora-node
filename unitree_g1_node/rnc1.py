@@ -48,6 +48,9 @@ _FSM_MAX_AGE_NS = 1000 * _MS
 # follows an accepted action, so holds keep the arm_sdk weight constant.
 _RAMP_STEP_NS = 20 * _MS
 _RECENT_IDS = 64
+# Stop and release ids are remembered longer: a replay older than this many stops
+# (or effective releases) is no longer recognised.
+_ID_HISTORY = 1024
 _TELEMETRY_GRACE_NS = 1500 * _MS
 _RECOVER_FRESH_NS = 500 * _MS
 _ERROR_LOG_INTERVAL_NS = 5000 * _MS
@@ -62,7 +65,7 @@ _HANDLED_PORTS = frozenset(
 
 class _Action(NamedTuple):
     target: np.ndarray
-    accepted_ns: int
+    capture_ns: int  # capture_monotonic_ns: actions age from capture, not receipt
 
 
 class _RecentIds:
@@ -162,7 +165,10 @@ class Rnc1G1Node:
         self._estopped = False
         self._estop_id: str | None = None
         self._estop_reason: str | None = None
-        self._estop_ids = _RecentIds(_RECENT_IDS)
+        self._estop_ids = _RecentIds(_ID_HISTORY)
+        # Stops that already had an effective release, and the release ids used.
+        self._released_estop_ids = _RecentIds(_ID_HISTORY)
+        self._release_ids = _RecentIds(_ID_HISTORY)
         self._release_id: str | None = None
         self._epoch = 0
         self._clamp_ticks = 0
@@ -180,7 +186,7 @@ class Rnc1G1Node:
         self._pending: _Action | None = None
         self._last_capture_ns = 0
         self._release_floor_ns = 0
-        # The acceptance time of the last action that was actually applied.
+        # The capture time of the last action that was actually applied.
         self._last_applied_ns: int | None = None
         self._ramp_ns = 0
 
@@ -346,12 +352,18 @@ class Rnc1G1Node:
     def _on_estop(self, message: dict | None) -> None:
         # A stop always latches at once, even when its payload is malformed.
         estop_id = _valid_id(message)
+        fresh_id = estop_id is not None and estop_id not in self._estop_ids
+        if estop_id is not None:
+            self._estop_ids.add(estop_id)
         newly = not self._estopped
         if newly:
             self._estopped = True
             self._bump_epoch()
             self._drop_grant()
-        if estop_id is not None or newly:
+        # Unlatched, any stop (even a replay) names the latch. While latched only a
+        # never-seen id replaces it, so a replayed old stop cannot bring back an id
+        # whose release is also being replayed.
+        if newly or fresh_id:
             reason = None if message is None else message.get("reason")
             self._estop_id = estop_id
             self._estop_reason = reason if isinstance(reason, str) else None
@@ -360,9 +372,8 @@ class Rnc1G1Node:
                 "estop payload has no usable id; latched without one" if newly
                 else "estop payload has no usable id; keeping the current latch id"
             )
-        fresh_id = estop_id is not None and estop_id not in self._estop_ids
-        if estop_id is not None:
-            self._estop_ids.add(estop_id)
+        elif not (newly or fresh_id):
+            logger.info("estop %s was seen before; keeping latch id %s", estop_id, self._estop_id)
         self._interrupt_handback("interrupted:estop")
         if self._fault is not None:
             # In FAULT a stop only latches, unless it re-confirms with the current token.
@@ -401,15 +412,15 @@ class Rnc1G1Node:
     def _reconfirm(self) -> None:
         """An operator stop with the current token: re-sample and confirm a new freeze."""
         self._end_recovery_window()  # the token is used up, whatever happens next
+        telemetry = self._read_telemetry()
+        if telemetry is None:
+            logger.warning("re-confirmation without fresh telemetry; staying in FAULT")
+            return
         if self._overlay_idle():
             # Nothing is commanded: the operator's stop re-latches without a write.
             self._fault = None
             self._freeze = None
             self._bump_epoch()
-            return
-        telemetry = self._read_telemetry()
-        if telemetry is None:
-            logger.warning("re-confirmation without telemetry; staying in FAULT")
             return
         try:
             self._controller.freeze(telemetry.joints)
@@ -432,10 +443,14 @@ class Rnc1G1Node:
         if (
             not self._estopped or self._fault is not None
             or not isinstance(estop_id, str) or estop_id != self._estop_id
+            or estop_id in self._released_estop_ids or release_id in self._release_ids
         ):
-            # Only the current latch can be released, and never in FAULT.
+            # Only the current latch can be released, once, never in FAULT, and a
+            # release id works only once: replays of old releases are ignored.
             logger.info("ignoring release %s for estop %r", release_id, estop_id)
             return
+        self._released_estop_ids.add(estop_id)
+        self._release_ids.add(release_id)
         self._release_id = release_id
         self._estopped = False
         self._bump_epoch()
@@ -599,7 +614,7 @@ class Rnc1G1Node:
             return
         self._last_capture_ns = capture_ns
         target = value.to_numpy(zero_copy_only=False).astype(np.float32)
-        self._pending = _Action(target, now_ns)
+        self._pending = _Action(target, capture_ns)
 
     def _actuate(self, now_ns: int, telemetry) -> None:
         pending, self._pending = self._pending, None
@@ -615,7 +630,7 @@ class Rnc1G1Node:
                 self._controller.hold_during_dropout(self._ramp_ns)
             elif (
                 pending is not None and self._may_follow()
-                and now_ns - pending.accepted_ns <= _ACTION_MAX_AGE_NS
+                and now_ns - pending.capture_ns <= _ACTION_MAX_AGE_NS
             ):
                 self._follow(pending, now_ns, telemetry)
             else:
@@ -630,7 +645,8 @@ class Rnc1G1Node:
         target[:12] = telemetry.joints[:12]  # legs always track the measured pose
         result = self._guard.filter_command(
             target, self._controller.guard_reference(telemetry.joints),
-            tracking_state="OK", now_ns=now_ns, frame_ts_ns=action.accepted_ns,
+            # A capture up to 50 ms ahead (allowed on receipt) counts as age 0.
+            tracking_state="OK", now_ns=now_ns, frame_ts_ns=min(action.capture_ns, now_ns),
         )
         applies = result.safety_state in ("ACTIVE", "CLAMPED") and (
             self._controller.holding or result.reason != "workspace"
@@ -652,7 +668,7 @@ class Rnc1G1Node:
             self._controller.tick(self._ramp_ns)
         else:
             self._controller.apply(result.command_25, self._ramp_ns)
-        self._last_applied_ns = action.accepted_ns
+        self._last_applied_ns = action.capture_ns
 
     def _track_telemetry(self, now_ns: int, telemetry) -> None:
         """The dropout grace, and the fresh-telemetry window that makes a FAULT recoverable."""

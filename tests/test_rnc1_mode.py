@@ -440,10 +440,20 @@ def test_revoke_drops_queued_actions_of_that_grant():
     assert rig.status["epoch"] == epoch + 1
 
 
+@pytest.mark.parametrize("age_ms, applied", [(50, True), (80, True), (90, False)])
+def test_action_ages_from_capture_until_applied(age_ms, applied):
+    rig = Rig()
+    rig.grant("g-1")
+    action(rig, "g-1", age_ms=age_ms)  # fresh on arrival; the next tick is 20 ms later
+    rig.tick()
+    assert len(rig.writes) == int(applied)
+    assert rig.status["state"] == ("RUNNING" if applied else "HOLDING")
+
+
 def test_stale_future_or_non_monotonic_action_dropped():
     rig = Rig()
     rig.grant("g-1")
-    action(rig, "g-1", age_ms=100)  # boundary: exactly 100 ms old is accepted
+    action(rig, "g-1", age_ms=80)  # boundary: exactly 100 ms old when applied
     rig.tick()
     assert len(rig.writes) == 1
     rig.follow("g-1", 2)

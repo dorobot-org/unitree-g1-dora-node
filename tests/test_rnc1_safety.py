@@ -303,6 +303,97 @@ def test_release_requires_matching_estop_id():
     assert (status["state"], status["release_id"], status["epoch"]) == ("HOLDING", "r-6", epoch + 1)
 
 
+# -- replayed estops and releases (T3-d) ---------------------------------------------
+
+
+def _frozen_only_since(rig, writes):
+    assert all(kind == "frozen" for kind, _, _ in rig.ok[writes:])
+
+
+def test_replayed_old_estop_never_replaces_a_newer_latch_after_release():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    rig.estop("e-1")
+    rig.release("r-1", "e-1")
+    rig.tick()
+    rig.estop("e-2")
+    epoch, writes = rig.status["epoch"], len(rig.ok)
+    rig.estop("e-1")  # a replay of the released stop
+    rig.tick(5)
+    status = rig.status
+    assert (status["state"], status["estop_id"], status["epoch"]) == ("ESTOPPED", "e-2", epoch)
+    status = rig.release("r-1", "e-1")  # a replay of its release
+    assert (status["state"], status["release_id"], status["epoch"]) == ("ESTOPPED", "r-1", epoch)
+    rig.tick(5)
+    _frozen_only_since(rig, writes)
+    assert rig.release("r-2", "e-2")["state"] == "HOLDING"
+
+
+def test_replayed_replaced_estop_while_latched_keeps_newer_id():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    rig.estop("e-1")
+    rig.estop("e-2")  # a new id replaces the latch id
+    epoch, writes = rig.status["epoch"], len(rig.ok)
+    rig.estop("e-1")
+    assert (rig.status["estop_id"], rig.status["epoch"]) == ("e-2", epoch)
+    status = rig.release("r-1", "e-1")
+    assert (status["state"], status["release_id"]) == ("ESTOPPED", None)
+    rig.tick(5)
+    _frozen_only_since(rig, writes)
+    assert rig.release("r-2", "e-2")["state"] == "HOLDING"
+
+
+def test_duplicate_release_id_is_ignored():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    rig.estop("e-1")
+    rig.release("r-1", "e-1")
+    rig.estop("e-3")
+    epoch = rig.status["epoch"]
+    status = rig.release("r-1", "e-3")  # the same release id again
+    assert (status["state"], status["release_id"], status["epoch"]) == ("ESTOPPED", "r-1", epoch)
+    status = rig.release("r-3", "e-3")
+    assert (status["state"], status["release_id"], status["epoch"]) == ("HOLDING", "r-3", epoch + 1)
+
+
+def test_replay_that_relatches_cannot_be_released_by_its_old_id():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    rig.estop("e-1")
+    rig.release("r-1", "e-1")
+    epoch = rig.status["epoch"]
+    status = rig.estop("e-1")  # unlatched: a replay still latches at once
+    assert (status["state"], status["estop_id"], status["epoch"]) == ("ESTOPPED", "e-1", epoch + 1)
+    assert rig.release("r-9", "e-1")["state"] == "ESTOPPED"  # e-1 was already released
+    rig.estop("e-4")  # the operator's next Stop, then Release
+    assert rig.status["estop_id"] == "e-4"
+    assert rig.release("r-4", "e-4")["state"] == "HOLDING"
+
+
+def test_estop_history_outlives_a_thousand_stops():
+    rig = SafetyRig()
+    rig.estop("e-old")
+    rig.release("r-old", "e-old")
+    for i in range(1000):
+        rig.send("estop", {"id": f"e-{i}", "reason": "op"})
+        rig.send("release", {"id": f"r-{i}", "estop_id": f"e-{i}"})
+    assert (rig.status["state"], rig.status["release_id"]) == ("HOLDING", "r-999")
+    rig.estop("e-current")
+    rig.estop("e-old")
+    assert (rig.status["estop_id"], rig.status["state"]) == ("e-current", "ESTOPPED")
+    assert rig.release("r-old", "e-old")["state"] == "ESTOPPED"
+    assert rig.arm.attempts == 0  # the overlay is idle throughout
+
+
+def test_recent_ids_are_bounded_fifo():
+    ids = rnc1._RecentIds(rnc1._ID_HISTORY)
+    assert rnc1._ID_HISTORY >= 1024
+    for i in range(rnc1._ID_HISTORY + 10):
+        ids.add(f"x-{i}")
+    assert "x-9" not in ids and "x-10" in ids and f"x-{rnc1._ID_HISTORY + 9}" in ids
+
+
 def test_release_after_interrupted_handback_does_not_resume_ramp_out():
     rig = SafetyRig()
     rig.running(ticks=30)
@@ -573,6 +664,40 @@ def test_fault_recovery_requires_current_recover_token():
     rig.follow("g-2", 3, target=TARGET)
     assert rig.status["state"] == "RUNNING"
     assert [w for _, _, w in rig.ok[-3:]] == pytest.approx([0.6, 0.64, 0.68])
+
+
+def test_idle_overlay_reconfirm_needs_fresh_telemetry():
+    rig = SafetyRig()
+    rig.arm.connected = False
+    rig.tick(75)
+    assert rig.status["fault"] == "telemetry_lost"
+    rig.arm.connected = True
+    rig.tick_until_recoverable()
+    token, epoch = rig.status["recover_token"], rig.status["epoch"]
+    rig.arm.connected = False  # feedback is gone by the time the token is used
+    status = rig.estop("e-1", recover=token)
+    assert (status["state"], status["fault"]) == ("FAULT", "telemetry_lost")
+    assert status["recover_token"] is None and status["recoverable"] is False
+    assert status["epoch"] == epoch + 1  # the latch only
+    rig.arm.connected = True
+    rig.tick(10)
+    assert rig.status["state"] == "FAULT" and rig.arm.attempts == 0
+
+
+def test_token_is_void_on_the_first_stale_tick():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    rig.arm.fail_next()
+    rig.tick()
+    rig.tick_until_recoverable()
+    token = rig.status["recover_token"]
+    rig.arm.connected = False
+    rig.tick()
+    assert rig.status["recover_token"] is None and rig.status["recoverable"] is False
+    rig.arm.connected = True
+    attempts = rig.arm.attempts
+    rig.estop("e-1", recover=token)
+    assert rig.status["state"] == "FAULT" and rig.arm.attempts == attempts
 
 
 def test_recovery_needs_fresh_telemetry_after_a_write_fault():
