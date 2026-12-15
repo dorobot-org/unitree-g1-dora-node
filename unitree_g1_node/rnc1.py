@@ -15,6 +15,11 @@ freeze that cannot be confirmed, a failed write, a 1.5 s telemetry loss or a
 device change is a FAULT: nothing more is written. The driver never leaves FAULT
 on its own; an operator stop carrying the current ``recover_token`` re-confirms
 a fresh freeze, after which the normal ``release`` applies.
+
+Every latch, and every change of its ``estop_id`` while latched, gets a new
+driver-minted ``latch_id``, reported in ``robot_status``. A release must name
+both the current ``estop_id`` and the current ``latch_id``, so a release sent
+before a (re-)latch can never clear it, even when the estop id is replayed.
 """
 
 from __future__ import annotations
@@ -49,11 +54,10 @@ _FSM_MAX_AGE_NS = 1000 * _MS
 # follows an accepted action, so holds keep the arm_sdk weight constant.
 _RAMP_STEP_NS = 20 * _MS
 _RECENT_IDS = 64
-# Stop and release ids are remembered longer (FIFO). Eviction still permits one
-# thing: a replayed estop more than this many stop ids old counts as new and, while
-# latched, names the latch. Clearing that latch with a replayed release further
-# needs the release id to be more than this many valid release ids old and the
-# estop id to be absent from the last this-many effectively released estop ids.
+# Stop and release ids are remembered longer (FIFO), as defence in depth. Eviction
+# still lets a replayed estop more than this many stop ids old count as new and, while
+# latched, name the latch. That mints a new latch id, so no release sent before the
+# replay can clear it: releases are bound to the driver-minted latch id.
 _ID_HISTORY = 1024
 _TELEMETRY_GRACE_NS = 1500 * _MS
 _RECOVER_FRESH_NS = 500 * _MS
@@ -172,6 +176,8 @@ class Rnc1G1Node:
         self._estopped = False
         self._estop_id: str | None = None
         self._estop_reason: str | None = None
+        # Minted on every latch and every latch id change; a release must name it.
+        self._latch_id: str | None = None
         self._estop_ids = _RecentIds(_ID_HISTORY)
         # Stops that already had an effective release, and every valid release id seen.
         self._released_estop_ids = _RecentIds(_ID_HISTORY)
@@ -245,6 +251,7 @@ class Rnc1G1Node:
             "claim_id": self._claim_id,
             "recover_token": self._recover_token,
             "estop_id": self._estop_id,
+            "latch_id": self._latch_id if self._estopped else None,
             "release_id": self._release_id,
             "estop_reason": self._estop_reason,
             "fault": self._fault,
@@ -352,6 +359,10 @@ class Rnc1G1Node:
         if self._controller is not None:
             self._controller.abandon()
 
+    def _mint_latch_id(self) -> None:
+        """A new latch, or a new id for it: nothing sent before now can name it. No epoch change."""
+        self._latch_id = uuid.uuid4().hex
+
     def _end_recovery_window(self) -> None:
         self._recover_token = None
         self._fresh_since_ns = None
@@ -374,6 +385,7 @@ class Rnc1G1Node:
             reason = None if message is None else message.get("reason")
             self._estop_id = estop_id
             self._estop_reason = reason if isinstance(reason, str) else None
+            self._mint_latch_id()  # a replay that re-latches gets a new one too
         if estop_id is None:
             logger.warning(
                 "estop payload has no usable id; latched without one" if newly
@@ -427,6 +439,7 @@ class Rnc1G1Node:
             # Nothing is commanded: the operator's stop re-latches without a write.
             self._fault = None
             self._freeze = None
+            self._mint_latch_id()
             self._bump_epoch()
             return
         try:
@@ -439,28 +452,39 @@ class Rnc1G1Node:
             return
         self._fault = None
         self._freeze = "confirmed"
+        self._mint_latch_id()
         self._bump_epoch()
 
     def _on_release(self, message: dict | None, now_ns: int) -> None:
+        """Clear the latch named by both ``estop_id`` and ``latch_id``.
+
+        Reference rule for the gate (and its test double): send ``release`` with the
+        ``estop_id`` AND the ``latch_id`` taken from the latest ``robot_status``.
+        A missing, non-string or mismatched ``latch_id`` leaves the latch in place.
+        """
         release_id = _valid_id(message)
         if release_id is None:
             logger.warning("ignoring release without a JSON object string id")
             return
         estop_id = message.get("estop_id")
+        latch_id = message.get("latch_id")
         reused = release_id in self._release_ids
         self._release_ids.add(release_id)  # every valid release id, effective or not
         if (
             not self._estopped or self._fault is not None
+            or not isinstance(latch_id, str) or not latch_id or latch_id != self._latch_id
             or not isinstance(estop_id, str) or estop_id != self._estop_id
             or estop_id in self._released_estop_ids or reused
         ):
             # Only the current latch can be released, once, never in FAULT, and only
-            # by a release id received for the first time: replays are ignored.
-            logger.info("ignoring release %s for estop %r", release_id, estop_id)
+            # by a release id received for the first time that names its latch id:
+            # replays and releases sent before the latch (or its last id change) are ignored.
+            logger.info("ignoring release %s for estop %r latch %r", release_id, estop_id, latch_id)
             return
         self._released_estop_ids.add(estop_id)
         self._release_id = release_id
         self._estopped = False
+        self._latch_id = None
         self._bump_epoch()
         # The freeze holds; actions captured before the release are never applied.
         self._release_floor_ns = now_ns

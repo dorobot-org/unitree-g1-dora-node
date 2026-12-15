@@ -266,7 +266,7 @@ def test_queued_handback_after_estop_and_rearm_is_stale():
     held = request(rig, None, id="hb-1")
     epoch = rig.status["epoch"]
     rig.send("estop", {"id": "e-1", "reason": "op"})
-    rig.send("release", {"id": "r-1", "estop_id": "e-1"})
+    rig.send("release", {"id": "r-1", "estop_id": "e-1", "latch_id": rig.status.get("latch_id")})
     assert rig.status["epoch"] == epoch + 2
     rig.tick(50)  # 1000 ms after issue
     writes = len(rig.writes)
@@ -684,7 +684,8 @@ def test_epoch_bumps_exactly_once_per_accepted_event(caplog):
     assert rig.status["grant_id"] is None
     assert bump("estop", {"id": "e-2", "reason": "op"}) == 0
     assert bump("mode", request(rig, "arm_sdk", id="g-3")) == 0  # rejected: estopped
-    assert bump("release", {"id": "r-1", "estop_id": "e-2"}) == 1
-    assert bump("release", {"id": "r-2", "estop_id": "e-2"}) == 0
+    latch_id = rig.status.get("latch_id")
+    assert bump("release", {"id": "r-1", "estop_id": "e-2", "latch_id": latch_id}) == 1
+    assert bump("release", {"id": "r-2", "estop_id": "e-2", "latch_id": latch_id}) == 0
     assert rig.status["state"] == "HOLDING"
     assert "claim" in caplog.text and "revoke" in caplog.text

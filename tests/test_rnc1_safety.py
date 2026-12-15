@@ -17,6 +17,8 @@ MEASURED_2 = MEASURED.copy()
 MEASURED_2[[16, 21]] = 0.2
 MEASURED_2[23:] = 0.75
 TICKS_TO_RECOVERABLE = 26  # the first fresh tick starts the window; 500 ms later is the 26th
+LATEST = object()  # release(): take the latch id from the latest robot_status
+OMIT = object()  # release(): send no latch_id key
 
 
 class SafetyRig(Rig):
@@ -31,8 +33,14 @@ class SafetyRig(Rig):
         self.send("estop", {"id": id, "reason": "op", **extra})
         return self.statuses()[-1]
 
-    def release(self, id, estop_id):
-        self.send("release", {"id": id, "estop_id": estop_id})
+    def release(self, id, estop_id, latch_id=LATEST):
+        """Release like the gate: estop_id and latch_id as the latest robot_status reports them."""
+        message = {"id": id, "estop_id": estop_id}
+        if latch_id is LATEST:
+            latch_id = self.status.get("latch_id")
+        if latch_id is not OMIT:
+            message["latch_id"] = latch_id
+        self.send("release", message)
         return self.statuses()[-1]
 
     def send_values(self, port, values):
@@ -290,7 +298,8 @@ def test_release_requires_matching_estop_id():
     status = rig.release("r-2", "e-1")  # a release of the previous latch
     assert (status["state"], status["release_id"]) == ("ESTOPPED", "r-1")
     rig.send("release", {"id": "r-3"})
-    rig.send_values("release", [json.dumps({"id": "r-4", "estop_id": "e-2"})] * 2)
+    release = {"id": "r-4", "estop_id": "e-2", "latch_id": rig.status.get("latch_id")}
+    rig.send_values("release", [json.dumps(release)] * 2)
     assert (rig.status["state"], rig.status["release_id"], rig.status["epoch"]) == ("ESTOPPED", "r-1", epoch)
 
     rig.estop("e-3")  # a new id while latched replaces the latch id
@@ -377,7 +386,8 @@ def test_estop_history_outlives_a_thousand_stops():
     rig.release("r-old", "e-old")
     for i in range(1000):
         rig.send("estop", {"id": f"e-{i}", "reason": "op"})
-        rig.send("release", {"id": f"r-{i}", "estop_id": f"e-{i}"})
+        latch_id = rig.node.status().get("latch_id")
+        rig.send("release", {"id": f"r-{i}", "estop_id": f"e-{i}", "latch_id": latch_id})
     assert (rig.status["state"], rig.status["release_id"]) == ("HOLDING", "r-999")
     rig.estop("e-current")
     rig.estop("e-old")
@@ -414,6 +424,159 @@ def test_evicted_estop_replay_with_an_ignored_release_cannot_clear_a_genuine_sto
     status = rig.release("r-x", "e-a")  # the replayed release is still recognised
     assert (status["state"], status["epoch"]) == ("ESTOPPED", epoch)
     assert rig.arm.attempts == 0
+
+
+# -- the driver-minted latch id (T3-g) ------------------------------------------------
+
+
+def test_relatched_superseded_stop_rejects_late_release():
+    # Review r2: R1(E1) is delayed past E2, R2(E2) and a duplicate E1 that re-latches.
+    rig = SafetyRig()
+    rig.running()
+    first_latch = rig.estop("E1").get("latch_id")  # what R1, sent then, carries
+    rig.estop("E2")
+    assert rig.release("R2", "E2")["state"] == "HOLDING"
+    rig.estop("E1")
+    assert rig.status["state"] == "ESTOPPED"
+    before = rig.status["epoch"]
+    rig.release("R1", "E1", latch_id=first_latch)  # R1's first delivery
+    assert rig.status["state"] == "ESTOPPED"
+    assert rig.status["epoch"] == before
+    assert rig.status["release_id"] == "R2"
+    rig.estop("E3")
+    assert rig.release("R3", "E3")["state"] == "HOLDING"
+
+
+def test_evicted_estop_then_delayed_first_release():
+    rig = SafetyRig()
+    rig.running()
+    first_latch = rig.estop("E1").get("latch_id")
+    for i in range(rnc1._ID_HISTORY):
+        rig.send("estop", {"id": f"new-{i}", "reason": "op"})
+    before = rig.status["epoch"]
+    rig.estop("E1")  # evicted, so it counts as new and names the latch
+    assert rig.status["estop_id"] == "E1"
+    writes = len(rig.ok)
+    rig.release("R1", "E1", latch_id=first_latch)  # the first delivery of R1
+    assert rig.status["state"] == "ESTOPPED"
+    assert rig.status["epoch"] == before
+    assert rig.status["release_id"] is None
+    rig.tick(5)
+    _frozen_only_since(rig, writes)
+
+
+@pytest.mark.parametrize(
+    "latch_id", [OMIT, None, "", 7, ["x"], "stale"], ids=["missing", "null", "empty", "int", "list", "stale"],
+)
+def test_release_without_current_latch_id_is_ignored_but_its_id_is_kept(latch_id):
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    stale = rig.estop("e-1")["latch_id"]
+    rig.estop("e-2")  # replaces the latch id, so e-1's latch id is stale
+    current = rig.status["latch_id"]
+    assert isinstance(stale, str) and isinstance(current, str) and stale != current
+    epoch, writes = rig.status["epoch"], len(rig.ok)
+    status = rig.release("r-1", "e-2", latch_id=stale if latch_id == "stale" else latch_id)
+    assert (status["state"], status["release_id"], status["epoch"]) == ("ESTOPPED", None, epoch)
+    assert status["latch_id"] == current
+    rig.tick(5)
+    _frozen_only_since(rig, writes)
+    # The ignored release's id is remembered: reusing it with the right latch id is still ignored.
+    assert rig.release("r-1", "e-2")["state"] == "ESTOPPED"
+    status = rig.release("r-2", "e-2")
+    assert (status["state"], status["release_id"], status["epoch"]) == ("HOLDING", "r-2", epoch + 1)
+
+
+def test_release_with_latest_estop_and_latch_id_takes_effect():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    status = rig.estop("e-1")
+    epoch = status["epoch"]
+    status = rig.release("r-1", status["estop_id"], latch_id=status["latch_id"])
+    assert (status["state"], status["release_id"], status["epoch"]) == ("HOLDING", "r-1", epoch + 1)
+    assert (status["latch_id"], status["freeze"]) == (None, "confirmed")
+
+
+def test_release_needs_both_current_estop_id_and_latch_id():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    rig.estop("e-1")
+    latch = rig.status["latch_id"]
+    assert rig.release("r-1", "e-other", latch_id=latch)["state"] == "ESTOPPED"
+    assert rig.release("r-2", "e-1", latch_id=latch.upper())["state"] == "ESTOPPED"
+    assert rig.release("r-3", "e-1", latch_id=latch)["state"] == "HOLDING"
+
+
+def test_replay_relatch_is_cleared_only_by_a_new_stop_and_its_latch_id():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    l1 = rig.estop("E1")["latch_id"]
+    rig.estop("E2")
+    l2 = rig.status["latch_id"]
+    rig.release("R2", "E2")
+    rig.tick()
+    status = rig.estop("E1")  # a delayed duplicate re-latches with a new latch id
+    l3 = status["latch_id"]
+    assert status["state"] == "ESTOPPED" and len({l1, l2, l3}) == 3
+    epoch = status["epoch"]
+    assert rig.release("R1", "E1", latch_id=l1)["state"] == "ESTOPPED"  # old estop id, old latch id
+    assert rig.release("R9", "E2", latch_id=l2)["state"] == "ESTOPPED"
+    status = rig.estop("E3")  # the operator's next Stop
+    l4 = status["latch_id"]
+    assert l4 not in (l1, l2, l3) and status["epoch"] == epoch
+    assert rig.release("R3", "E3", latch_id=l3)["state"] == "ESTOPPED"  # latch id before the Stop
+    status = rig.release("R4", "E3", latch_id=l4)
+    assert (status["state"], status["release_id"], status["epoch"]) == ("HOLDING", "R4", epoch + 1)
+
+
+def test_latch_id_is_minted_per_latch_and_per_latch_id_change():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    assert rig.status["latch_id"] is None
+    status = rig.estop("e-1")
+    l1, epoch = status["latch_id"], status["epoch"]
+    assert isinstance(l1, str) and len(l1) == 32 and int(l1, 16) >= 0  # uuid4().hex
+    assert rig.estop("e-1")["latch_id"] == l1  # a duplicate keeps it
+    rig.send("estop", "not json {")  # a malformed stop keeps the latch and its id
+    assert rig.status["latch_id"] == l1
+    status = rig.estop("e-2")  # a replacing id mints a new one; the epoch is unchanged
+    l2 = status["latch_id"]
+    assert l2 not in (None, l1) and status["epoch"] == epoch
+    assert rig.estop("e-1")["latch_id"] == l2  # a replay of a seen id changes nothing
+    rig.tick(3)
+    assert rig.status["latch_id"] == l2  # ticks never re-mint
+    assert rig.release("r-2", "e-2")["latch_id"] is None
+    status = rig.estop("e-3")
+    assert status["latch_id"] not in (None, l1, l2)
+    assert rig.release("r-3", "e-3")["latch_id"] is None
+    rig.send("estop", "not json {")  # unlatched, a malformed stop latches with a fresh latch id
+    assert rig.status["estop_id"] is None and rig.status["latch_id"] not in (None, l1, l2)
+
+
+def test_latch_id_in_fault_and_on_reconfirm():
+    rig = SafetyRig()
+    rig.running(ticks=16)
+    rig.arm.connected = False
+    rig.tick(75)
+    assert (rig.status["fault"], rig.status["latch_id"]) == ("telemetry_lost", None)  # FAULT, no latch
+    rig.arm.connected = True
+    rig.lag(MEASURED)
+    status = rig.estop("e-1")
+    l1 = status["latch_id"]
+    assert status["state"] == "FAULT" and isinstance(l1, str)
+    assert rig.release("r-1", "e-1")["state"] == "FAULT"  # never in FAULT
+    status = rig.estop("e-2")  # a new id in FAULT replaces the latch id
+    l2 = status["latch_id"]
+    assert status["state"] == "FAULT" and l2 not in (None, l1)
+    rig.tick_until_recoverable()
+    epoch = rig.status["epoch"]
+    status = rig.estop("e-ok", recover=rig.status["recover_token"])
+    l3 = status["latch_id"]
+    assert (status["state"], status["estop_id"]) == ("ESTOPPED", "e-ok")
+    assert l3 not in (None, l1, l2) and status["epoch"] == epoch + 1
+    assert rig.release("r-2", "e-ok", latch_id=l2)["state"] == "ESTOPPED"
+    status = rig.release("r-3", "e-ok")
+    assert (status["state"], status["latch_id"]) == ("HOLDING", None)
 
 
 def test_estop_latches_before_recording_history():

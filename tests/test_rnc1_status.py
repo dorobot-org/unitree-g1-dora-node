@@ -10,7 +10,7 @@ from unitree_g1_node.rnc1 import Rnc1G1Node, build_node
 
 KEYS = {
     "state", "mode", "mode_id", "mode_reject", "grant_id", "epoch", "claim_id",
-    "recover_token", "estop_id", "release_id", "estop_reason", "fault", "recoverable",
+    "recover_token", "estop_id", "latch_id", "release_id", "estop_reason", "fault", "recoverable",
     "freeze", "backend", "device_id", "device_age_ms", "boot_id", "limits", "ts_ns",
 }
 MS = 1_000_000
@@ -68,8 +68,8 @@ def test_status_has_all_keys_and_estop_id_key_always_present():
     node, out = make(), Rec()
     node.tick(0, out)
     first = out.statuses()[0]
-    assert set(first) == KEYS
-    assert first["estop_id"] is None and first["epoch"] == 0
+    assert set(first) == KEYS and len(KEYS) == 21
+    assert first["estop_id"] is None and first["latch_id"] is None and first["epoch"] == 0
     assert first["claim_id"] is None and first["recover_token"] is None
     assert first["limits"] == {"max_delta_rad": 0.08, "fsm_allowlist": [500], "clamp_ticks": 0}
     assert first["recoverable"] is False and first["backend"] == "fake"
@@ -82,7 +82,8 @@ def test_estop_echoes_id_and_release_records_id():
     assert out.statuses()[-1]["estop_id"] == "e-1"
     assert out.statuses()[-1]["state"] == "ESTOPPED"
     assert out.statuses()[-1]["estop_reason"] == "operator"
-    node.on_event(ev("release", json.dumps({"id": "r-1", "estop_id": "e-1"})), out)
+    latch_id = out.statuses()[-1]["latch_id"]
+    node.on_event(ev("release", json.dumps({"id": "r-1", "estop_id": "e-1", "latch_id": latch_id})), out)
     assert out.statuses()[-1]["release_id"] == "r-1"
     assert out.statuses()[-1]["state"] == "HOLDING"
 
@@ -108,12 +109,14 @@ def test_malformed_estop_still_latches_without_id(payload, caplog):
 def test_malformed_release_is_ignored_with_warning(payload, caplog):
     node, out = make(), Rec()
     node.on_event(ev("estop", json.dumps({"id": "e-1"})), out)
-    node.on_event(ev("release", json.dumps({"id": "r-1", "estop_id": "e-1"})), out)
+    latch_id = node.status().get("latch_id")
+    node.on_event(ev("release", json.dumps({"id": "r-1", "estop_id": "e-1", "latch_id": latch_id})), out)
     node.on_event(ev("estop", json.dumps({"id": "e-2"})), out)
     before = node.status()
     if isinstance(payload, list):
+        valid = {"id": "r-2", "estop_id": "e-2", "latch_id": before.get("latch_id")}
         payload_event = {"type": "INPUT", "id": "release", "metadata": {},
-                         "value": pa.array([json.dumps({"id": "r-2", "estop_id": "e-2"}), "x"])}
+                         "value": pa.array([json.dumps(valid), "x"])}
         node.on_event(payload_event, out)
     else:
         node.on_event(ev("release", payload), out)
