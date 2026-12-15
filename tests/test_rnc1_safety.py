@@ -359,6 +359,53 @@ def test_device_change_in_fault_keeps_first_reason_and_blocks_recovery():
     assert status["device_id"] == "fake:g1-r1"
 
 
+# -- idle overlay ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("history", ["never_enabled", "handed_back", "no_telemetry"])
+def test_idle_overlay_estop_latches_without_freezing_or_writing(history):
+    rig = SafetyRig()
+    if history == "handed_back":
+        rig.running(ticks=30)
+        rig.send("mode", request(rig, None, id="hb-1"))
+        rig.tick(30)
+        assert rig.status["mode"] is None
+    elif history == "no_telemetry":
+        rig.arm.connected = False
+        rig.tick(10)
+    attempts, epoch = rig.arm.attempts, rig.status["epoch"]
+    status = rig.estop("e-1")
+    assert (status["state"], status["freeze"], status["fault"]) == ("ESTOPPED", None, None)
+    assert (status["estop_id"], status["epoch"], status["mode"]) == ("e-1", epoch + 1, None)
+    rig.arm.connected = True
+    rig.tick(100)
+    assert rig.status["state"] == "ESTOPPED" and rig.arm.attempts == attempts
+    status = rig.release("r-1", "e-1")
+    assert (status["state"], status["freeze"], status["epoch"]) == ("HOLDING", None, epoch + 2)
+    rig.tick(100)
+    assert rig.arm.attempts == attempts
+    rig.grant("g-2")
+    rig.follow("g-2", 3)
+    assert rig.status["state"] == "RUNNING"
+    assert [w for _, _, w in rig.ok[-3:]] == pytest.approx([0.01, 0.04, 0.08])  # a normal ramp-in
+
+
+def test_idle_overlay_recovery_relatches_without_writing():
+    rig = SafetyRig()
+    rig.arm.connected = False
+    rig.tick(75)
+    assert rig.status["fault"] == "telemetry_lost" and rig.status["freeze"] == "unconfirmed"
+    rig.arm.connected = True
+    rig.tick_until_recoverable()
+    epoch = rig.status["epoch"]
+    status = rig.estop("e-1", recover=rig.status["recover_token"])
+    assert (status["state"], status["fault"], status["freeze"]) == ("ESTOPPED", None, None)
+    assert status["epoch"] == epoch + 2  # the latch and the re-confirmation
+    rig.release("r-1", "e-1")
+    rig.tick(50)
+    assert rig.status["state"] == "HOLDING" and rig.arm.attempts == 0
+
+
 # -- recovery ---------------------------------------------------------------------
 
 

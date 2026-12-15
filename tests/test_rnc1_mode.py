@@ -190,11 +190,7 @@ def test_mode_preconditions_reject_with_reason(reason, kwargs, setup):
     assert status["mode"] is None and status["grant_id"] is None and status["mode_id"] is None
     assert status["epoch"] == epoch
     rig.tick(5)
-    if reason == "estopped":
-        # The latch froze the idle overlay: weight-only holds at the measured pose, no motion.
-        assert_holds(rig.writes, rig.arm.pose, 0.0)
-    else:
-        assert not rig.writes
+    assert not rig.writes
 
 
 @pytest.mark.parametrize("index", range(7))

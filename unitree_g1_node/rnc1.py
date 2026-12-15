@@ -8,6 +8,8 @@ issued in, and an accepted event adds exactly one to the epoch.
 
 Stops never fall back to a vendor locomotion stop: an ``estop`` freezes the
 arm overlay at the pose measured when it latched, at the last written weight.
+With an idle overlay (``mode`` None and no command held) it only latches:
+nothing is frozen and nothing is written.
 The freeze is confirmed only once its first ``write_frozen`` has returned. A
 freeze that cannot be confirmed, a failed write, a 1.5 s telemetry loss or a
 device change is a FAULT: nothing more is written. The driver never leaves FAULT
@@ -365,7 +367,16 @@ class Rnc1G1Node:
                 self._reconfirm()
             return
         if newly:
-            self._freeze_measured()
+            if self._overlay_idle():
+                # Nothing is commanded, so there is nothing to freeze or confirm.
+                self._freeze = None
+            else:
+                self._freeze_measured()
+
+    def _overlay_idle(self) -> bool:
+        """The arm overlay was never enabled, or a completed hand-back cleared it."""
+        controller = self._controller
+        return self._mode is None and (controller is None or not controller.holding)
 
     def _freeze_measured(self) -> None:
         """Freeze at the pose measured now; FAULT if the first frozen write does not return."""
@@ -386,6 +397,12 @@ class Rnc1G1Node:
     def _reconfirm(self) -> None:
         """An operator stop with the current token: re-sample and confirm a new freeze."""
         self._end_recovery_window()  # the token is used up, whatever happens next
+        if self._overlay_idle():
+            # Nothing is commanded: the operator's stop re-latches without a write.
+            self._fault = None
+            self._freeze = None
+            self._bump_epoch()
+            return
         telemetry = self._read_telemetry()
         if telemetry is None:
             logger.warning("re-confirmation without telemetry; staying in FAULT")
