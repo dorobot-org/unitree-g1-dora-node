@@ -38,6 +38,8 @@ JOINT_NAMES_25: tuple[str, ...] = tuple(joint[0] for joint in _JOINTS)
 # The vendor DDS slots preserve gaps for the six absent waist/wrist motors.
 BODY_MOTOR_INDICES = (*range(13), *range(15, 20), *range(22, 27))
 _JOINT_MIN, _JOINT_MAX = np.array([joint[1:] for joint in _JOINTS], dtype=np.float32).T
+# Public per-joint limits of the 25-value stream (read-only use outside this module).
+JOINT_MIN_25, JOINT_MAX_25 = _JOINT_MIN, _JOINT_MAX
 
 # Pelvis-relative wrist envelope in meters. Limit rearward and overhead reach
 # and keep wrists above the hip plane while allowing the neutral standing pose.

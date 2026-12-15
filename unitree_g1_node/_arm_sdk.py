@@ -33,6 +33,8 @@ class ArmSdkDex1Controller:
         self._release_start_weight = 0.0
         self._release_tick = None
         self._zero_writes = 0
+        self._last_written = None
+        self._frozen_weight = None
 
     def enable(self, mode, now_ns):
         if self.releasing:
@@ -44,6 +46,7 @@ class ArmSdkDex1Controller:
         if self._backend is not backend:
             self._backend = backend
             self._command = None
+            self._frozen_weight = None  # a freeze belongs to the backend it was written to
             self._started_ns = now_ns
 
     def telemetry(self):
@@ -64,10 +67,26 @@ class ArmSdkDex1Controller:
     def releasing(self):
         return self._release_tick is not None
 
+    @property
+    def frozen(self):
+        return self._frozen_weight is not None
+
+    @property
+    def last_written(self):
+        """The command and weight of the last write that returned, or None."""
+        return self._last_written
+
+    def _written(self, weight):
+        self._weight = weight
+        self._last_written = (self._command.copy(), weight)
+
     def guard_reference(self, measured):
         return self._command if self.holding else measured
 
     def tick(self, now_ns):
+        if self.frozen:
+            self._write_frozen()
+            return
         if not self.holding:
             return
         if self.releasing:
@@ -78,23 +97,58 @@ class ArmSdkDex1Controller:
             if self._backend.ramp_weight else 1.0
         )
         self._backend.write(self._command, weight)
-        self._weight = weight
+        self._written(weight)
 
     def _tick_release(self):
         self._release_tick = min(_RELEASE_RAMP_TICKS, self._release_tick + 1)
         remaining = _RELEASE_RAMP_TICKS - self._release_tick
         weight = self._release_start_weight * remaining / _RELEASE_RAMP_TICKS
         self._backend.write(self._command, weight, hold_grippers=True)
+        # A dropout hold during the ramp-out must keep this weight, not the pre-ramp-out one.
+        self._written(weight)
         if remaining == 0:
             self._zero_writes += 1
             if self._zero_writes >= _RELEASE_ZERO_TICKS:
                 self._clear_command()
 
     def hold_during_dropout(self, now_ns):
+        if self.frozen:
+            # The frozen target does not depend on feedback.
+            self._write_frozen()
+            return
         if self.holding and self._backend.ramp_weight:
             # Preserve the current arm blend and pause the ramp-in clock.
             self._started_ns = now_ns - int(self._weight * _WEIGHT_RAMP_NS)
             self._backend.write(self._command, self._weight, hold_grippers=True)
+            self._written(self._weight)
+
+    def freeze(self, target):
+        """Hold ``target`` at the last written weight; every later tick calls ``write_frozen``.
+
+        Aborts a ramp-out. Selects a backend again after ``abandon()``. Does not write.
+        """
+        if self._backend is None:
+            self._backend = self._backends["arm_sdk"] or self._backends["lowcmd_sim"]
+        self._release_tick = None
+        self._zero_writes = 0
+        self._command = np.array(target, dtype=np.float32, copy=True)
+        self._frozen_weight = 0.0 if self._last_written is None else self._last_written[1]
+
+    def _write_frozen(self):
+        self._backend.write_frozen(self._command, self._frozen_weight)
+        self._written(self._frozen_weight)
+
+    def resume(self, command, now_ns):
+        """Leave the freeze: the ramp-in continues from the frozen weight. Does not write."""
+        weight = self._frozen_weight or 0.0
+        self._frozen_weight = None
+        self._command = command.copy()
+        self._started_ns = now_ns - int(weight * _WEIGHT_RAMP_NS)
+
+    def abandon(self):
+        """Drop the command, backend and freeze without writing anything."""
+        self._frozen_weight = None
+        self._clear_command()
 
     def disable(self):
         """Release the arm overlay. The simulated lowcmd path continues holding."""
@@ -109,6 +163,8 @@ class ArmSdkDex1Controller:
         self._zero_writes = 0
 
     def stop(self, *, immediate=False):
+        # A frozen command ramps out (or stops) from the frozen weight like any other.
+        self._frozen_weight = None
         if not immediate and self.holding and self._backend.ramp_weight:
             if not self.releasing:
                 self._release_start_weight = self._weight
@@ -161,6 +217,18 @@ class LowCmdSimBackend:
             self._sim.set_dex1_target(pose[23:])
         else:
             self._sim.set_dex1_target(self._sim.dex1_position())
+        self._sim.lowcmd_publisher.Write(cmd)
+
+    def write_frozen(self, pose, weight):
+        """Like ``write``, but the grippers always target the frozen ``pose[23:]``."""
+        from ._offline_sdk import FakeLowCmd
+
+        cmd = FakeLowCmd()
+        if weight:
+            for stream_index, motor_index in enumerate(BODY_MOTOR_INDICES):
+                target = STAND_READY_POSE[motor_index] if stream_index < 12 else pose[stream_index]
+                _set_motor(cmd.motor_cmd[motor_index], motor_index, target)
+        self._sim.set_dex1_target(pose[23:])
         self._sim.lowcmd_publisher.Write(cmd)
 
 
@@ -234,6 +302,18 @@ class DdsArmSdkBackend:
                 self._write_arm(pose, weight)
             finally:
                 self._write_grippers(None)
+
+    def write_frozen(self, pose, weight):
+        """Hold ``pose[12:23]`` at ``weight`` and step both Dex1 toward the fixed ``pose[23:]``.
+
+        The gripper target is the opening sampled when the freeze latched, not the
+        live reading that the ``hold_grippers`` path follows. Both grippers are
+        written even when the arm write fails.
+        """
+        try:
+            self._write_arm(pose, weight)
+        finally:
+            self._write_grippers(pose[23:])
 
     def _write_arm(self, pose, weight):
         cmd = self._make_arm_cmd()

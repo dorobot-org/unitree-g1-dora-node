@@ -43,9 +43,16 @@ class Rec:
         return {n for n, _, _ in self.sent}
 
 
+class FreezableBackend(StreamBackend):
+    """StreamBackend plus the write_frozen method every RNC/1 backend provides."""
+
+    def write_frozen(self, pose, weight):
+        self.writes.append((pose.copy(), weight))
+
+
 def make(identity=lambda: "fake:g1-r0", controller="default", clock=None, **kw):
     if controller == "default":
-        controller = ArmSdkDex1Controller(arm_sdk=StreamBackend())
+        controller = ArmSdkDex1Controller(arm_sdk=FreezableBackend())
     return Rnc1G1Node(
         controller=controller, backend_kind="fake", identity=identity, fsm_sample=None,
         fsm_allowlist=frozenset({500}), clock=clock or Clock(), **kw,
@@ -75,8 +82,9 @@ def test_estop_echoes_id_and_release_records_id():
     assert out.statuses()[-1]["estop_id"] == "e-1"
     assert out.statuses()[-1]["state"] == "ESTOPPED"
     assert out.statuses()[-1]["estop_reason"] == "operator"
-    node.on_event(ev("release", json.dumps({"id": "r-1"})), out)
+    node.on_event(ev("release", json.dumps({"id": "r-1", "estop_id": "e-1"})), out)
     assert out.statuses()[-1]["release_id"] == "r-1"
+    assert out.statuses()[-1]["state"] == "HOLDING"
 
 
 @pytest.mark.parametrize(
@@ -95,15 +103,23 @@ def test_malformed_estop_still_latches_without_id(payload, caplog):
 
 
 @pytest.mark.parametrize(
-    "payload", ["r-bare", "not json {", "[1]", "{}", '{"id": 7}', None],
+    "payload", ["r-bare", "not json {", "[1]", "{}", '{"id": 7}', None, ["two", "items"]],
 )
 def test_malformed_release_is_ignored_with_warning(payload, caplog):
     node, out = make(), Rec()
-    node.on_event(ev("release", json.dumps({"id": "r-1"})), out)
+    node.on_event(ev("estop", json.dumps({"id": "e-1"})), out)
+    node.on_event(ev("release", json.dumps({"id": "r-1", "estop_id": "e-1"})), out)
+    node.on_event(ev("estop", json.dumps({"id": "e-2"})), out)
     before = node.status()
-    node.on_event(ev("release", payload), out)
+    if isinstance(payload, list):
+        payload_event = {"type": "INPUT", "id": "release", "metadata": {},
+                         "value": pa.array([json.dumps({"id": "r-2", "estop_id": "e-2"}), "x"])}
+        node.on_event(payload_event, out)
+    else:
+        node.on_event(ev("release", payload), out)
     after = node.status()
     assert after["release_id"] == "r-1" == before["release_id"]
+    assert after["state"] == "ESTOPPED"
     assert "ignoring release" in caplog.text
 
 

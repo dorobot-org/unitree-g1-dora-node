@@ -4,8 +4,15 @@ Selected with ``UNITREE_G1_RNC1=1``. The node publishes ``robot_status``,
 requires an explicit backend, re-reads the device id, and owns the control
 epoch: grants (``mode: "arm_sdk"``), revoke, gate takeover (``claim``) and the
 explicit hand-back (``mode: None``). Every request is bound to the epoch it was
-issued in, and an accepted event adds exactly one to the epoch. Stop/fault
-semantics (freeze, release matching, FAULT recovery) are layered on by Task 3.
+issued in, and an accepted event adds exactly one to the epoch.
+
+Stops never fall back to a vendor locomotion stop: an ``estop`` freezes the
+arm overlay at the pose measured when it latched, at the last written weight.
+The freeze is confirmed only once its first ``write_frozen`` has returned. A
+freeze that cannot be confirmed, a failed write, a 1.5 s telemetry loss or a
+device change is a FAULT: nothing more is written. The driver never leaves FAULT
+on its own; an operator stop carrying the current ``recover_token`` re-confirms
+a fresh freeze, after which the normal ``release`` applies.
 """
 
 from __future__ import annotations
@@ -22,7 +29,7 @@ import numpy as np
 import pyarrow as pa
 
 from ._identity import device_identity
-from .g1_23dof_dex1 import _JOINT_MAX, _JOINT_MIN, SafetyGuard
+from .g1_23dof_dex1 import JOINT_MAX_25, JOINT_MIN_25, SafetyGuard
 
 logger = logging.getLogger("unitree_g1_node.rnc1")
 
@@ -38,6 +45,11 @@ _FSM_MAX_AGE_NS = 1000 * _MS
 # follows an accepted action, so holds keep the arm_sdk weight constant.
 _RAMP_STEP_NS = 20 * _MS
 _RECENT_IDS = 64
+_TELEMETRY_GRACE_NS = 1500 * _MS
+_RECOVER_FRESH_NS = 500 * _MS
+_ERROR_LOG_INTERVAL_NS = 5000 * _MS
+# Never recoverable, like an init fault: the device under the driver is not the one it froze.
+_DEVICE_CHANGED = "device_changed"
 _VOLATILE_KEYS = frozenset({"ts_ns", "device_age_ms"})
 _IGNORED_PORTS = frozenset({"cmd_request", "xr_gesture"})
 _HANDLED_PORTS = frozenset(
@@ -56,16 +68,19 @@ class _Action(NamedTuple):
 
 
 class _RecentIds:
-    """The results of the most recent ``size`` ids, in first-seen order."""
+    """The most recent ``size`` ids (with an optional result each), in first-seen order."""
 
     def __init__(self, size: int):
         self._size = size
-        self._items: OrderedDict[str, str] = OrderedDict()
+        self._items: OrderedDict[str, str | None] = OrderedDict()
 
     def __contains__(self, item: str) -> bool:
         return item in self._items
 
-    def add(self, item: str, result: str) -> None:
+    def result(self, item: str) -> str | None:
+        return self._items.get(item)
+
+    def add(self, item: str, result: str | None = None) -> None:
         self._items[item] = result
         while len(self._items) > self._size:
             self._items.popitem(last=False)
@@ -75,7 +90,7 @@ def _json_object(event: dict) -> dict | None:
     """Decode the gate's wire form: one JSON object string in a length-1 array."""
     try:
         value = event.get("value")
-        raw = value[0].as_py() if value is not None and len(value) else None
+        raw = value[0].as_py() if value is not None and len(value) == 1 else None
         parsed = json.loads(raw) if isinstance(raw, str) else None
     except Exception:  # noqa: BLE001
         return None
@@ -140,9 +155,14 @@ class Rnc1G1Node:
         self._now_ns = clock()
 
         self._fault = init_fault
+        # init faults and device changes are never recoverable.
+        self._fault_recoverable = init_fault is None
+        self._freeze: str | None = None  # None, "unconfirmed" or "confirmed"
+        self._recover_token: str | None = None
         self._estopped = False
         self._estop_id: str | None = None
         self._estop_reason: str | None = None
+        self._estop_ids = _RecentIds(_RECENT_IDS)
         self._release_id: str | None = None
         self._epoch = 0
         self._clamp_ticks = 0
@@ -159,8 +179,9 @@ class Rnc1G1Node:
         self._guard: SafetyGuard | None = None
         self._pending: _Action | None = None
         self._last_capture_ns = 0
-        self._release_floor_ns = 0  # raised by Task 3's release
-        self._last_accept_ns: int | None = None
+        self._release_floor_ns = 0
+        # The acceptance time of the last action that was actually applied.
+        self._last_applied_ns: int | None = None
         self._ramp_ns = 0
 
         self._device_id: str | None = None
@@ -168,6 +189,9 @@ class Rnc1G1Node:
         self._next_identity_ns: int | None = None
 
         self._last_telemetry_ns = 0
+        self._last_fresh_ns = self._now_ns  # the dropout grace counts from construction
+        self._fresh_since_ns: int | None = None
+        self._next_telemetry_error_ns: int | None = None
         self._last_status_key: str | None = None
         self._next_status_ns: int | None = None
 
@@ -181,8 +205,8 @@ class Rnc1G1Node:
             return "ESTOPPED"
         if (
             self._mode == "arm_sdk" and self._grant_id is not None
-            and self._last_accept_ns is not None
-            and self._now_ns - self._last_accept_ns <= _ACTION_MAX_AGE_NS
+            and self._last_applied_ns is not None
+            and self._now_ns - self._last_applied_ns <= _ACTION_MAX_AGE_NS
         ):
             return "RUNNING"
         return "HOLDING"
@@ -200,13 +224,13 @@ class Rnc1G1Node:
             "grant_id": self._grant_id,
             "epoch": self._epoch,
             "claim_id": self._claim_id,
-            "recover_token": None,
+            "recover_token": self._recover_token,
             "estop_id": self._estop_id,
             "release_id": self._release_id,
             "estop_reason": self._estop_reason,
             "fault": self._fault,
-            "recoverable": False,
-            "freeze": None,
+            "recoverable": self._recover_token is not None,
+            "freeze": self._freeze,
             "backend": self._backend,
             "device_id": self._device_id,
             "device_age_ms": age_ms,
@@ -253,7 +277,7 @@ class Rnc1G1Node:
         if port == "estop":
             self._on_estop(message)
         elif port == "release":
-            self._on_release(message)
+            self._on_release(message, now_ns)
         elif port == "mode":
             resend = self._on_mode(message, now_ns)
         elif port == "revoke":
@@ -266,6 +290,7 @@ class Rnc1G1Node:
         self._now_ns = now_ns
         self._read_identity(now_ns)
         telemetry = self._read_telemetry()
+        self._track_telemetry(now_ns, telemetry)
         self._actuate(now_ns, telemetry)
         self._publish_telemetry(send_output, telemetry)
         self._publish_status(send_output, now_ns)
@@ -280,30 +305,121 @@ class Rnc1G1Node:
         self._grant_id = None
         self._guard = None
         self._pending = None
-        self._last_accept_ns = None
+        self._last_applied_ns = None
+
+    def _interrupt_handback(self, reason: str) -> None:
+        """A stop or fault ends a ramp-out; it is not resumed after a rearm."""
+        if self._mode != "releasing":
+            return
+        self._mode = "arm_sdk"
+        self._mode_reject = {"id": self._handback_id, "reason": reason}
+        self._handback_id = None
+
+    def _enter_fault(self, reason: str, *, recoverable: bool = True) -> None:
+        """FAULT: revoke, drop actions and abandon the overlay without writing.
+
+        A fault while already in FAULT keeps the first reason and epoch, but its
+        side effects still apply.
+        """
+        if not recoverable:
+            self._fault_recoverable = False
+        if self._fault is None:
+            self._fault = reason
+            self._freeze = "unconfirmed"
+            self._bump_epoch()
+        self._drop_grant()
+        self._interrupt_handback("interrupted:fault")
+        self._end_recovery_window()
+        if self._controller is not None:
+            self._controller.abandon()
+
+    def _end_recovery_window(self) -> None:
+        self._recover_token = None
+        self._fresh_since_ns = None
 
     def _on_estop(self, message: dict | None) -> None:
-        # A stop always takes effect, even when its payload is malformed.
-        if not self._estopped:
+        # A stop always latches at once, even when its payload is malformed.
+        estop_id = _valid_id(message)
+        newly = not self._estopped
+        if newly:
             self._estopped = True
             self._bump_epoch()
             self._drop_grant()
-        self._estop_id = _valid_id(message)
-        if self._estop_id is None:
-            logger.warning("estop payload has no usable id; latched without one")
-        reason = None if message is None else message.get("reason")
-        self._estop_reason = reason if isinstance(reason, str) else None
+        if estop_id is not None or newly:
+            reason = None if message is None else message.get("reason")
+            self._estop_id = estop_id
+            self._estop_reason = reason if isinstance(reason, str) else None
+        if estop_id is None:
+            logger.warning(
+                "estop payload has no usable id; latched without one" if newly
+                else "estop payload has no usable id; keeping the current latch id"
+            )
+        fresh_id = estop_id is not None and estop_id not in self._estop_ids
+        if estop_id is not None:
+            self._estop_ids.add(estop_id)
+        self._interrupt_handback("interrupted:estop")
+        if self._fault is not None:
+            # In FAULT a stop only latches, unless it re-confirms with the current token.
+            recover = None if message is None else message.get("recover")
+            if fresh_id and self._recover_token is not None and recover == self._recover_token:
+                self._reconfirm()
+            return
+        if newly:
+            self._freeze_measured()
 
-    def _on_release(self, message: dict | None) -> None:
+    def _freeze_measured(self) -> None:
+        """Freeze at the pose measured now; FAULT if the first frozen write does not return."""
+        telemetry = self._read_telemetry()
+        if self._controller is None or telemetry is None:
+            self._enter_fault("freeze_unconfirmed")
+            return
+        self._freeze = "unconfirmed"
+        try:
+            self._controller.freeze(telemetry.joints)
+            self._controller.tick(self._ramp_ns)
+        except Exception:  # noqa: BLE001
+            logger.exception("the first frozen write failed")
+            self._enter_fault("write_failed")
+            return
+        self._freeze = "confirmed"
+
+    def _reconfirm(self) -> None:
+        """An operator stop with the current token: re-sample and confirm a new freeze."""
+        self._end_recovery_window()  # the token is used up, whatever happens next
+        telemetry = self._read_telemetry()
+        if telemetry is None:
+            logger.warning("re-confirmation without telemetry; staying in FAULT")
+            return
+        try:
+            self._controller.freeze(telemetry.joints)
+            self._controller.tick(self._ramp_ns)
+        except Exception:  # noqa: BLE001
+            logger.exception("the re-confirming frozen write failed")
+            self._controller.abandon()
+            self._fault = "write_failed"
+            return
+        self._fault = None
+        self._freeze = "confirmed"
+        self._bump_epoch()
+
+    def _on_release(self, message: dict | None, now_ns: int) -> None:
         release_id = _valid_id(message)
         if release_id is None:
             logger.warning("ignoring release without a JSON object string id")
             return
+        estop_id = message.get("estop_id")
+        if (
+            not self._estopped or self._fault is not None
+            or not isinstance(estop_id, str) or estop_id != self._estop_id
+        ):
+            # Only the current latch can be released, and never in FAULT.
+            logger.info("ignoring release %s for estop %r", release_id, estop_id)
+            return
         self._release_id = release_id
-        if self._estopped:
-            # Task 3 matches release.estop_id to the current latch.
-            self._estopped = False
-            self._bump_epoch()
+        self._estopped = False
+        self._bump_epoch()
+        # The freeze holds; actions captured before the release are never applied.
+        self._release_floor_ns = now_ns
 
     def _on_claim(self, message: dict | None) -> None:
         claim_id = _valid_id(message)
@@ -312,7 +428,7 @@ class Rnc1G1Node:
             return
         if claim_id in self._claims:
             return
-        self._claims.add(claim_id, "claimed")
+        self._claims.add(claim_id)
         # A takeover only revokes: mode, latch, fault and weight are unchanged.
         self._bump_epoch()
         self._drop_grant()
@@ -336,6 +452,10 @@ class Rnc1G1Node:
             logger.warning("ignoring malformed mode request without a usable id")
             return False
         if request_id in self._mode_results:
+            # Not executed again: its original result is re-sent once.
+            original = self._mode_results.result(request_id)
+            if original != "accepted":
+                self._mode_reject = {"id": request_id, "reason": original}
             return True
         reason = self._evaluate_mode(message, request_id, now_ns)
         self._mode_results.add(request_id, reason or "accepted")
@@ -409,10 +529,11 @@ class Rnc1G1Node:
         if self._mode is None:
             self._mode_id = request_id
             return
-        # From arm_sdk: revoke, then ramp out from the last written weight.
+        # From arm_sdk: revoke, then ramp out from the last written (or frozen) weight.
         self._drop_grant()
         self._mode = "releasing"
         self._handback_id = request_id
+        self._freeze = None
         self._controller.stop(immediate=False)
         self._finish_handback_if_released()
 
@@ -450,19 +571,20 @@ class Rnc1G1Node:
         if age_ns > _ACTION_MAX_AGE_NS or -age_ns > _MAX_FUTURE_SKEW_NS:
             return
         self._last_capture_ns = capture_ns
-        self._last_accept_ns = now_ns
         target = value.to_numpy(zero_copy_only=False).astype(np.float32)
         self._pending = _Action(target, now_ns)
 
     def _actuate(self, now_ns: int, telemetry) -> None:
-        if self._controller is None or self._mode is None:
-            return
         pending, self._pending = self._pending, None
+        if self._controller is None or self._fault is not None:
+            return  # nothing is written in FAULT, not even the last command
         try:
             if self._mode == "releasing":
                 self._controller.tick(self._ramp_ns)
                 self._finish_handback_if_released()
             elif telemetry is None:
+                # Unlatched dropouts hold the last write (a freeze holds its target)
+                # until the grace runs out.
                 self._controller.hold_during_dropout(self._ramp_ns)
             elif (
                 pending is not None and self._may_follow()
@@ -471,9 +593,10 @@ class Rnc1G1Node:
                 self._follow(pending, now_ns, telemetry)
             else:
                 self._controller.tick(self._ramp_ns)
-        except (RuntimeError, OSError):
-            # Task 3 turns a failed write into FAULT write_failed.
-            logger.exception("arm_sdk write failed")
+        except Exception:  # noqa: BLE001
+            # Never resent: a reconnect must not chase an old target.
+            logger.exception("arm write failed")
+            self._enter_fault("write_failed")
 
     def _follow(self, action: _Action, now_ns: int, telemetry) -> None:
         target = action.target.copy()
@@ -486,14 +609,42 @@ class Rnc1G1Node:
             self._controller.holding or result.reason != "workspace"
         )
         if not applies:
+            self._last_applied_ns = None
             self._controller.tick(self._ramp_ns)
             return
+        bounded = np.clip(target[12:], JOINT_MIN_25[12:], JOINT_MAX_25[12:])
         if result.reason in ("slew_limit", "joint_limit") and np.any(
-            np.abs(result.command_25 - np.clip(target, _JOINT_MIN, _JOINT_MAX)) > 1e-6
+            np.abs(result.command_25[12:] - bounded) > 1e-6
         ):
-            self._clamp_ticks += 1
+            self._clamp_ticks += 1  # the arms or grippers were step-limited
         self._ramp_ns += _RAMP_STEP_NS
-        self._controller.apply(result.command_25, self._ramp_ns)
+        if self._controller.frozen:
+            # The first applied action after a freeze continues from the frozen weight.
+            self._controller.resume(result.command_25, self._ramp_ns)
+            self._freeze = None
+            self._controller.tick(self._ramp_ns)
+        else:
+            self._controller.apply(result.command_25, self._ramp_ns)
+        self._last_applied_ns = action.accepted_ns
+
+    def _track_telemetry(self, now_ns: int, telemetry) -> None:
+        """The dropout grace, and the fresh-telemetry window that makes a FAULT recoverable."""
+        if telemetry is None:
+            self._end_recovery_window()
+            if self._fault is None and now_ns - self._last_fresh_ns >= _TELEMETRY_GRACE_NS:
+                self._enter_fault("telemetry_lost")
+            return
+        self._last_fresh_ns = now_ns
+        if self._fresh_since_ns is None:
+            self._fresh_since_ns = now_ns
+        recoverable = (
+            self._fault is not None and self._fault_recoverable and self._controller is not None
+            and now_ns - self._fresh_since_ns >= _RECOVER_FRESH_NS
+        )
+        if not recoverable:
+            self._recover_token = None
+        elif self._recover_token is None:
+            self._recover_token = str(uuid.uuid4())
 
     def _read_identity(self, now_ns: int) -> None:
         if self._next_identity_ns is not None and now_ns < self._next_identity_ns:
@@ -515,8 +666,7 @@ class Rnc1G1Node:
         self._on_device_changed()
 
     def _on_device_changed(self) -> None:
-        # Task 3 adds the grant revoke and epoch bump to fault entry.
-        self._fault = "device_changed"
+        self._enter_fault(_DEVICE_CHANGED, recoverable=False)
 
     def _read_telemetry(self):
         if self._controller is None:
@@ -524,7 +674,10 @@ class Rnc1G1Node:
         try:
             return self._controller.telemetry()
         except Exception:  # noqa: BLE001
-            logger.exception("telemetry read failed")
+            # A persistent failure would otherwise log a traceback every tick.
+            if self._next_telemetry_error_ns is None or self._now_ns >= self._next_telemetry_error_ns:
+                self._next_telemetry_error_ns = self._now_ns + _ERROR_LOG_INTERVAL_NS
+                logger.exception("telemetry read failed (repeats are logged every 5 s)")
             return None
 
     def _read_fsm(self) -> FsmSample | None:

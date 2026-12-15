@@ -34,14 +34,18 @@ class ClockedBackend(StreamBackend):
             return None
         return StreamingState(self.pose.copy(), (1, 0, 0, 0, 0, 0, 0, 0, 0, 9.81), self.clock(), self.clock())
 
+    def write_frozen(self, pose, weight):
+        self.writes.append((pose.copy(), weight))
+
 
 class Rig:
     def __init__(
         self, *, backend_kind="fake", fsm=None, allowlist=frozenset({500}),
         identity=lambda: "fake:g1-r0", max_delta_rad=0.08, init_fault=None, controller=True,
+        arm=ClockedBackend,
     ):
         self.clock = Clock(10_000 * MS)
-        self.arm = ClockedBackend(self.clock)
+        self.arm = arm(self.clock)
         self.controller = ArmSdkDex1Controller(arm_sdk=self.arm) if controller else None
         self.node = Rnc1G1Node(
             controller=self.controller, backend_kind=backend_kind, identity=identity,
@@ -78,7 +82,7 @@ class Rig:
         return self.arm.writes
 
     def grant(self, id):
-        self.send("mode", request(self.node, "arm_sdk", id=id))
+        self.send("mode", request(self, "arm_sdk", id=id))
         assert self.status["grant_id"] == id, self.status["mode_reject"]
 
     def follow(self, grant_id, ticks, target=TARGET):
@@ -87,14 +91,14 @@ class Rig:
             self.tick()
 
 
-def request(node, mode, *, id, epoch=None, boot_id=None, issued_ns=None):
-    status = node.status()
+def request(rig, mode, *, id, epoch=None, boot_id=None, issued_ns=None):
+    status = rig.node.status()
     return {
         "id": id,
         "mode": mode,
         "epoch": status["epoch"] if epoch is None else epoch,
         "boot_id": status["boot_id"] if boot_id is None else boot_id,
-        "issued_ns": node._clock() if issued_ns is None else issued_ns,
+        "issued_ns": rig.clock() if issued_ns is None else issued_ns,
     }
 
 
@@ -126,7 +130,7 @@ def assert_holds(writes, pose, weight):
 def test_mode_request_enables_and_echoes_id():
     rig = Rig()
     epoch = rig.status["epoch"]
-    rig.send("mode", request(rig.node, "arm_sdk", id="g-1"))
+    rig.send("mode", request(rig, "arm_sdk", id="g-1"))
     status = rig.statuses()[-1]
     assert status["mode"] == "arm_sdk"
     assert status["grant_id"] == status["mode_id"] == "g-1"
@@ -144,15 +148,15 @@ def test_hardware_grant_needs_fresh_allowed_fsm(age_ms):
     assert rig.status["mode"] == "arm_sdk"
 
 
-def _malformed(node):
+def _malformed(rig):
     return [
-        {**request(node, "lowcmd_sim", id="g-1")},
-        {k: v for k, v in request(node, "arm_sdk", id="g-1").items() if k != "epoch"},
-        {k: v for k, v in request(node, "arm_sdk", id="g-1").items() if k != "mode"},
-        {**request(node, "arm_sdk", id="g-1"), "epoch": True},
-        {**request(node, "arm_sdk", id="g-1"), "epoch": "0"},
-        {**request(node, "arm_sdk", id="g-1"), "issued_ns": 1.5},
-        {**request(node, "arm_sdk", id="g-1"), "boot_id": 7},
+        {**request(rig, "lowcmd_sim", id="g-1")},
+        {k: v for k, v in request(rig, "arm_sdk", id="g-1").items() if k != "epoch"},
+        {k: v for k, v in request(rig, "arm_sdk", id="g-1").items() if k != "mode"},
+        {**request(rig, "arm_sdk", id="g-1"), "epoch": True},
+        {**request(rig, "arm_sdk", id="g-1"), "epoch": "0"},
+        {**request(rig, "arm_sdk", id="g-1"), "issued_ns": 1.5},
+        {**request(rig, "arm_sdk", id="g-1"), "boot_id": 7},
     ]
 
 
@@ -180,20 +184,24 @@ def test_mode_preconditions_reject_with_reason(reason, kwargs, setup):
     if setup is not None:
         setup(rig)
     epoch = rig.status["epoch"]
-    rig.send("mode", request(rig.node, "arm_sdk", id="g-1"))
+    rig.send("mode", request(rig, "arm_sdk", id="g-1"))
     status = rig.statuses()[-1]
     assert status["mode_reject"] == {"id": "g-1", "reason": reason}
     assert status["mode"] is None and status["grant_id"] is None and status["mode_id"] is None
     assert status["epoch"] == epoch
     rig.tick(5)
-    assert not rig.writes
+    if reason == "estopped":
+        # The latch froze the idle overlay: weight-only holds at the measured pose, no motion.
+        assert_holds(rig.writes, rig.arm.pose, 0.0)
+    else:
+        assert not rig.writes
 
 
 @pytest.mark.parametrize("index", range(7))
 def test_malformed_mode_rejected_when_id_readable(index):
     rig = Rig()
     epoch = rig.status["epoch"]
-    rig.send("mode", _malformed(rig.node)[index])
+    rig.send("mode", _malformed(rig)[index])
     status = rig.statuses()[-1]
     assert status["mode_reject"] == {"id": "g-1", "reason": "malformed"}
     assert status["mode"] is None and status["grant_id"] is None and status["epoch"] == epoch
@@ -232,7 +240,7 @@ def test_stale_boot_epoch_or_expired_requests_rejected(mode, reason, change):
     epoch = rig.status["epoch"]
     writes = len(rig.writes)
     msg = request(
-        rig.node, mode, id="r-1", boot_id=change.get("boot_id"),
+        rig, mode, id="r-1", boot_id=change.get("boot_id"),
         epoch=epoch + change.get("epoch_delta", 0),
         issued_ns=rig.clock() + change.get("issued_delta_ms", 0) * MS,
     )
@@ -251,7 +259,7 @@ def test_stale_boot_epoch_or_expired_requests_rejected(mode, reason, change):
 @pytest.mark.parametrize("issued_delta_ms", [-2000, +50])
 def test_request_age_boundaries_accepted(issued_delta_ms):
     rig = Rig()
-    rig.send("mode", request(rig.node, "arm_sdk", id="g-1", issued_ns=rig.clock() + issued_delta_ms * MS))
+    rig.send("mode", request(rig, "arm_sdk", id="g-1", issued_ns=rig.clock() + issued_delta_ms * MS))
     assert rig.status["grant_id"] == "g-1"
 
 
@@ -259,7 +267,7 @@ def test_queued_handback_after_estop_and_rearm_is_stale():
     rig = Rig()
     rig.grant("g-1")
     rig.follow("g-1", 10)
-    held = request(rig.node, None, id="hb-1")
+    held = request(rig, None, id="hb-1")
     epoch = rig.status["epoch"]
     rig.send("estop", {"id": "e-1", "reason": "op"})
     rig.send("release", {"id": "r-1", "estop_id": "e-1"})
@@ -319,7 +327,7 @@ def test_old_handback_after_takeover_is_stale_and_motionless(held_mode):
     rig.follow("g-old", 10)
     rig.send("revoke", {"id": "rv-1", "grant_id": "g-old"})
     assert rig.status["mode"] == "arm_sdk" and rig.status["grant_id"] is None
-    held = request(rig.node, held_mode, id="old-1")
+    held = request(rig, held_mode, id="old-1")
     rig.send("claim", {"id": "c-new"})
     rig.tick(70)  # 1400 ms after issue
     writes = len(rig.writes)
@@ -337,10 +345,10 @@ def test_old_handback_after_takeover_is_stale_and_motionless(held_mode):
 @pytest.mark.parametrize("order", ["old_first", "new_first"])
 def test_request_from_restarted_gate_crossing(order):
     rig = Rig()
-    old = request(rig.node, "arm_sdk", id="Y")
+    old = request(rig, "arm_sdk", id="Y")
     rig.send("claim", {"id": "c-new"})
     assert rig.statuses()[-1]["claim_id"] == "c-new"
-    new = request(rig.node, "arm_sdk", id="X")
+    new = request(rig, "arm_sdk", id="X")
     for msg in ([old, new] if order == "old_first" else [new, old]):
         rig.send("mode", msg)
         if msg is old:
@@ -356,7 +364,7 @@ def test_duplicate_id_not_reexecuted():
     calls = []
     enable = rig.controller.enable
     rig.controller.enable = lambda *a: (calls.append(a), enable(*a))[1]
-    msg = request(rig.node, "arm_sdk", id="g-1")
+    msg = request(rig, "arm_sdk", id="g-1")
     rig.send("mode", msg)
     epoch, sent = rig.status["epoch"], len(rig.statuses())
     rig.send("mode", msg)
@@ -364,23 +372,27 @@ def test_duplicate_id_not_reexecuted():
     assert len(rig.statuses()) == sent + 1  # the original result is re-sent once
     assert rig.statuses()[-1]["mode_reject"] is None
 
-    rejected = request(rig.node, "arm_sdk", id="r-1", epoch=epoch - 1)
+    rejected = request(rig, "arm_sdk", id="r-1", epoch=epoch - 1)
     rig.send("mode", rejected)
-    rig.send("mode", request(rig.node, "arm_sdk", id="r-2", boot_id="other"))
-    rig.send("mode", {**rejected, "epoch": epoch})  # same id, now valid: still not executed
+    rig.send("mode", request(rig, "arm_sdk", id="r-2", boot_id="other"))
     assert rig.status["mode_reject"] == {"id": "r-2", "reason": "stale_boot"}
+    sent = len(rig.statuses())
+    rig.send("mode", {**rejected, "epoch": epoch})  # same id, now valid: still not executed
+    assert len(rig.statuses()) == sent + 1
+    # Its original result is re-sent, not a new rejection or an execution.
+    assert rig.statuses()[-1]["mode_reject"] == {"id": "r-1", "reason": "stale_epoch"}
     assert rig.status["grant_id"] == "g-1" and rig.status["epoch"] == epoch
 
 
 def test_duplicate_ids_remembered_for_the_last_64():
     rig = Rig()
-    first = request(rig.node, "arm_sdk", id="g-0")
+    first = request(rig, "arm_sdk", id="g-0")
     rig.send("mode", first)
     for i in range(63):
-        rig.send("mode", request(rig.node, "arm_sdk", id=f"x-{i}", boot_id="other"))
+        rig.send("mode", request(rig, "arm_sdk", id=f"x-{i}", boot_id="other"))
     rig.send("mode", first)
     assert rig.status["mode_reject"]["id"] == "x-62"  # still remembered
-    rig.send("mode", request(rig.node, "arm_sdk", id="x-63", boot_id="other"))
+    rig.send("mode", request(rig, "arm_sdk", id="x-63", boot_id="other"))
     rig.send("mode", first)  # now forgotten: evaluated again, its epoch is stale
     assert rig.status["mode_reject"] == {"id": "g-0", "reason": "stale_epoch"}
 
@@ -477,6 +489,30 @@ def test_legs_always_measured_and_step_limited(max_delta, clamped):
     assert rig.status["limits"]["clamp_ticks"] == clamped
 
 
+def test_clamp_ticks_count_only_step_limited_arm_joints():
+    rig = Rig()
+    rig.grant("g-1")
+    rig.follow("g-1", 12)  # the arms have reached TARGET
+    clamped = rig.status["limits"]["clamp_ticks"]
+    rig.arm.pose[:12] = 0.5  # the measured legs jump: only the legs are step-limited
+    rig.follow("g-1", 3)
+    assert rig.status["limits"]["clamp_ticks"] == clamped
+    rig.follow("g-1", 2, target=FAR)
+    assert rig.status["limits"]["clamp_ticks"] == clamped + 2
+
+
+def test_running_only_after_an_action_is_applied():
+    rig = Rig()
+    rig.grant("g-1")
+    rig.arm.connected = False  # the accepted action cannot be applied on the next tick
+    action(rig, "g-1")
+    rig.tick()
+    assert rig.status["state"] == "HOLDING" and not rig.writes
+    rig.arm.connected = True
+    rig.follow("g-1", 1)
+    assert rig.status["state"] == "RUNNING"
+
+
 def test_hold_after_100ms_without_action_reports_holding():
     rig = Rig()
     rig.grant("g-1")
@@ -510,7 +546,7 @@ def test_handback_revokes_grant_and_actions_dropped_during_ramp():
     _following(rig)
     pose = rig.writes[-1][0]
     epoch = rig.status["epoch"]
-    rig.send("mode", request(rig.node, None, id="hb-1"))
+    rig.send("mode", request(rig, None, id="hb-1"))
     status = rig.statuses()[-1]
     assert (status["mode"], status["grant_id"], status["epoch"]) == ("releasing", None, epoch + 1)
     assert status["mode_id"] == "g-1" and status["state"] == "HOLDING"
@@ -527,9 +563,9 @@ def test_handback_revokes_grant_and_actions_dropped_during_ramp():
 def test_enable_rejected_while_releasing():
     rig = Rig()
     _following(rig)
-    rig.send("mode", request(rig.node, None, id="hb-1"))
+    rig.send("mode", request(rig, None, id="hb-1"))
     rig.tick(5)
-    rig.send("mode", request(rig.node, "arm_sdk", id="g-2"))
+    rig.send("mode", request(rig, "arm_sdk", id="g-2"))
     status = rig.statuses()[-1]
     assert status["mode_reject"] == {"id": "g-2", "reason": "releasing"}
     assert status["mode"] == "releasing" and status["grant_id"] is None
@@ -541,22 +577,22 @@ def test_enable_rejected_while_releasing():
 def test_handback_rejected_while_releasing_estopped_or_fault():
     rig = Rig()
     _following(rig)
-    rig.send("mode", request(rig.node, None, id="hb-1"))
-    rig.send("mode", request(rig.node, None, id="hb-2"))
+    rig.send("mode", request(rig, None, id="hb-1"))
+    rig.send("mode", request(rig, None, id="hb-2"))
     assert rig.status["mode_reject"] == {"id": "hb-2", "reason": "releasing"}
     rig.tick(27)
     rig.send("estop", {"id": "e-1", "reason": "op"})
-    rig.send("mode", request(rig.node, None, id="hb-3"))
+    rig.send("mode", request(rig, None, id="hb-3"))
     assert rig.status["mode_reject"] == {"id": "hb-3", "reason": "estopped"}
     faulted = Rig(init_fault="backend_unset")
-    faulted.send("mode", request(faulted.node, None, id="hb-4"))
+    faulted.send("mode", request(faulted, None, id="hb-4"))
     assert faulted.status["mode_reject"] == {"id": "hb-4", "reason": "fault"}
 
 
 def test_handback_receipt_only_after_final_zero_write():
     rig = Rig()
     _following(rig)
-    rig.send("mode", request(rig.node, None, id="hb-1"))
+    rig.send("mode", request(rig, None, id="hb-1"))
     epoch = rig.status["epoch"]
     writes = len(rig.writes)
     for i in range(1, 28):
@@ -575,7 +611,7 @@ def test_handback_before_any_write_completes_at_once():
     rig = Rig()
     rig.grant("g-1")
     epoch = rig.status["epoch"]
-    rig.send("mode", request(rig.node, None, id="hb-1"))
+    rig.send("mode", request(rig, None, id="hb-1"))
     status = rig.statuses()[-1]
     assert (status["mode"], status["mode_id"], status["epoch"]) == (None, "hb-1", epoch + 2)
     rig.tick(5)
@@ -585,7 +621,7 @@ def test_handback_before_any_write_completes_at_once():
 def test_handback_when_already_none_echoes_without_writes():
     rig = Rig()
     epoch = rig.status["epoch"]
-    rig.send("mode", request(rig.node, None, id="hb-1"))
+    rig.send("mode", request(rig, None, id="hb-1"))
     status = rig.statuses()[-1]
     assert (status["mode"], status["mode_id"], status["epoch"]) == (None, "hb-1", epoch + 1)
     assert status["mode_reject"] is None
@@ -621,19 +657,19 @@ def test_epoch_bumps_exactly_once_per_accepted_event(caplog):
         return epochs[-1] - epochs[-2]
 
     assert bump("release", {"id": "r-0", "estop_id": "none"}) == 0  # nothing latched
-    assert bump("mode", request(rig.node, "arm_sdk", id="g-1")) == 1
+    assert bump("mode", request(rig, "arm_sdk", id="g-1")) == 1
     assert bump("claim", {"id": "c-1"}) == 1  # also revokes g-1, no extra bump
     assert rig.status["grant_id"] is None
     assert bump("claim", {"id": "c-1"}) == 0
     assert bump("claim", {"id": ""}) == 0
     assert bump("claim", "c-bare") == 0
-    assert bump("mode", request(rig.node, "arm_sdk", id="g-2")) == 1
+    assert bump("mode", request(rig, "arm_sdk", id="g-2")) == 1
     assert bump("revoke", {"id": "rv-0", "grant_id": "g-1"}) == 0
     assert bump("revoke", {"id": "rv-1"}) == 0
     assert bump("estop", {"id": "e-1", "reason": "op"}) == 1  # also revokes g-2
     assert rig.status["grant_id"] is None
     assert bump("estop", {"id": "e-2", "reason": "op"}) == 0
-    assert bump("mode", request(rig.node, "arm_sdk", id="g-3")) == 0  # rejected: estopped
+    assert bump("mode", request(rig, "arm_sdk", id="g-3")) == 0  # rejected: estopped
     assert bump("release", {"id": "r-1", "estop_id": "e-2"}) == 1
     assert bump("release", {"id": "r-2", "estop_id": "e-2"}) == 0
     assert rig.status["state"] == "HOLDING"
