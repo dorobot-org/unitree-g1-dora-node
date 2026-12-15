@@ -30,6 +30,7 @@ from typing import Callable, NamedTuple
 import numpy as np
 import pyarrow as pa
 
+from ._fsm_reader import FsmSample
 from ._identity import device_identity
 from .g1_23dof_dex1 import JOINT_MAX_25, JOINT_MIN_25, SafetyGuard
 
@@ -57,11 +58,6 @@ _IGNORED_PORTS = frozenset({"cmd_request", "xr_gesture"})
 _HANDLED_PORTS = frozenset(
     {"tick", "action_joint", "estop", "release", "mode", "revoke", "claim"}
 )
-
-
-class FsmSample(NamedTuple):
-    fsm_id: int | None
-    ts_ns: int
 
 
 class _Action(NamedTuple):
@@ -144,8 +140,10 @@ class Rnc1G1Node:
         init_fault: str | None = None,
         clock: Callable[[], int] = time.monotonic_ns,
         utc: Callable[[], int] = time.time_ns,
+        on_close: Callable[[], None] | None = None,
     ):
         self._controller = controller
+        self._on_close = on_close
         self._backend = backend_kind
         self._identity = identity
         self._fsm_sample = fsm_sample
@@ -196,6 +194,12 @@ class Rnc1G1Node:
         self._next_telemetry_error_ns: int | None = None
         self._last_status_key: str | None = None
         self._next_status_ns: int | None = None
+
+    def close(self) -> None:
+        """Stop background helpers (the hardware FSM poller). Writes nothing."""
+        on_close, self._on_close = self._on_close, None
+        if on_close is not None:
+            on_close()
 
     # -- status -----------------------------------------------------------
 
@@ -757,6 +761,8 @@ def build_node(environ=None, *, clock: Callable[[], int] = time.monotonic_ns) ->
     init_fault: str | None = None
     controller = None
     backend_kind: str | None = None
+    fsm_sample: Callable[[], FsmSample | None] | None = None
+    on_close: Callable[[], None] | None = None
     iface = env.get("DDS_NETWORK_INTERFACE", "")
     body_ip = env.get("UNITREE_G1_BODY_IP", "192.168.123.161")
 
@@ -807,6 +813,8 @@ def build_node(environ=None, *, clock: Callable[[], int] = time.monotonic_ns) ->
             logger.exception("hardware backend init failed")
             controller = None
             init_fault = f"backend_init_failed: {exc}"
+        if controller is not None:
+            fsm_sample, on_close = _start_fsm_poller()
     else:
         init_fault = f"backend_invalid:{backend}"
         identity = lambda: None  # noqa: E731
@@ -815,12 +823,26 @@ def build_node(environ=None, *, clock: Callable[[], int] = time.monotonic_ns) ->
         controller=controller,
         backend_kind=backend_kind,
         identity=identity,
-        fsm_sample=None,
+        fsm_sample=fsm_sample,
         fsm_allowlist=allowlist,
         max_delta_rad=max_delta,
         init_fault=init_fault,
         clock=clock,
+        on_close=on_close,
     )
+
+
+def _start_fsm_poller():
+    """Poll GetFsmId in the background; without it every hardware grant is ``fsm_unavailable``."""
+    try:
+        from ._fsm_reader import FsmPoller, FsmReader  # noqa: PLC0415
+
+        poller = FsmPoller(FsmReader())
+        poller.start()
+    except Exception:  # noqa: BLE001
+        logger.exception("FSM reader init failed; grants are rejected as fsm_unavailable")
+        return None, None
+    return poller.sample, poller.stop
 
 
 def main() -> None:
@@ -828,6 +850,9 @@ def main() -> None:
     node_impl = build_node()
     from dora import Node  # noqa: PLC0415
 
-    dora_node = Node()
-    for event in dora_node:
-        node_impl.on_event(event, dora_node.send_output)
+    try:
+        dora_node = Node()
+        for event in dora_node:
+            node_impl.on_event(event, dora_node.send_output)
+    finally:
+        node_impl.close()
