@@ -58,11 +58,40 @@ def test_status_has_all_keys_and_estop_id_key_always_present():
 def test_estop_echoes_id_and_release_records_id():
     node, out = make(), Rec()
     node.tick(0, out)
-    node.on_event(ev("estop", "e-1"), out)
+    node.on_event(ev("estop", json.dumps({"id": "e-1", "reason": "operator"})), out)
     assert out.statuses()[-1]["estop_id"] == "e-1"
     assert out.statuses()[-1]["state"] == "ESTOPPED"
+    assert out.statuses()[-1]["estop_reason"] == "operator"
     node.on_event(ev("release", json.dumps({"id": "r-1"})), out)
     assert out.statuses()[-1]["release_id"] == "r-1"
+
+
+@pytest.mark.parametrize(
+    "payload", ["e-bare", "not json {", "[1]", '"s"', "{}", '{"id": ""}', '{"id": "  "}', '{"id": 5}'],
+)
+def test_malformed_estop_still_latches_without_id(payload, caplog):
+    node, out = make(), Rec()
+    node.on_event(ev("estop", payload), out)
+    status = out.statuses()[-1]
+    assert status["state"] == "ESTOPPED" and status["estop_id"] is None
+    assert "latched without one" in caplog.text
+    node.on_event({"type": "INPUT", "id": "estop", "value": pa.array([], type=pa.string()),
+                   "metadata": {"id": "m"}}, out)
+    assert out.statuses()[-1]["state"] == "ESTOPPED"
+    assert out.statuses()[-1]["estop_id"] is None
+
+
+@pytest.mark.parametrize(
+    "payload", ["r-bare", "not json {", "[1]", "{}", '{"id": 7}', None],
+)
+def test_malformed_release_is_ignored_with_warning(payload, caplog):
+    node, out = make(), Rec()
+    node.on_event(ev("release", json.dumps({"id": "r-1"})), out)
+    before = node.status()
+    node.on_event(ev("release", payload), out)
+    after = node.status()
+    assert after["release_id"] == "r-1" == before["release_id"]
+    assert "ignoring release" in caplog.text
 
 
 def test_status_sent_on_change_and_every_200ms():
@@ -70,7 +99,7 @@ def test_status_sent_on_change_and_every_200ms():
     for i in range(50):
         node.tick(i * 20 * MS, out)
     assert len(out.statuses()) == 5
-    node.on_event(ev("estop", "e-2"), out)
+    node.on_event(ev("estop", json.dumps({"id": "e-2"})), out)
     assert len(out.statuses()) == 6
 
 

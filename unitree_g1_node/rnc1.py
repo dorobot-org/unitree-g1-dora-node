@@ -35,27 +35,20 @@ class FsmSample(NamedTuple):
     ts_ns: int
 
 
-def _first_string(value: Any) -> str | None:
+def _json_object(event: dict) -> dict | None:
+    """Decode the gate's wire form: one JSON object string in a length-1 array."""
     try:
-        item = value[0].as_py() if hasattr(value, "__getitem__") and len(value) else None
+        value = event.get("value")
+        raw = value[0].as_py() if value is not None and len(value) else None
+        parsed = json.loads(raw) if isinstance(raw, str) else None
     except Exception:  # noqa: BLE001
         return None
-    return item if isinstance(item, str) else None
+    return parsed if isinstance(parsed, dict) else None
 
 
-def _message(event: dict) -> dict:
-    """Decode an id-bearing message: JSON object, bare id string, or metadata id."""
-    raw = _first_string(event.get("value"))
-    meta = event.get("metadata") or {}
-    if raw is not None:
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            return {"id": raw}
-        if isinstance(parsed, dict):
-            return parsed
-        return {"id": raw}
-    return {"id": meta.get("id")}
+def _valid_id(message: dict | None) -> str | None:
+    item = None if message is None else message.get("id")
+    return item if isinstance(item, str) and item.strip() else None
 
 
 class Rnc1G1Node:
@@ -84,6 +77,7 @@ class Rnc1G1Node:
         self._now_ns = clock()
 
         self._fault = init_fault
+        self._estopped = False
         self._estop_id: str | None = None
         self._estop_reason: str | None = None
         self._release_id: str | None = None
@@ -104,7 +98,7 @@ class Rnc1G1Node:
     def state(self) -> str:
         if self._fault is not None:
             return "FAULT"
-        if self._estop_id is not None:
+        if self._estopped:
             return "ESTOPPED"
         return "HOLDING"
 
@@ -166,12 +160,20 @@ class Rnc1G1Node:
         now_ns = self._clock()
         self._now_ns = now_ns
         if port == "estop":
-            message = _message(event)
-            self._estop_id = message.get("id")
-            reason = message.get("reason")
+            # A stop always takes effect, even when its payload is malformed.
+            message = _json_object(event)
+            self._estopped = True
+            self._estop_id = _valid_id(message)
+            if self._estop_id is None:
+                logger.warning("estop payload has no usable id; latched without one")
+            reason = None if message is None else message.get("reason")
             self._estop_reason = reason if isinstance(reason, str) else None
         elif port == "release":
-            self._release_id = _message(event).get("id")
+            release_id = _valid_id(_json_object(event))
+            if release_id is None:
+                logger.warning("ignoring release without a JSON object string id")
+            else:
+                self._release_id = release_id
         # action_joint, mode, revoke and claim are handled by later tasks.
         self._publish_status(send_output, now_ns)
 
