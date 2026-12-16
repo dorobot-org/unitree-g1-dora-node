@@ -1,6 +1,8 @@
 """The read-only FSM reader (GetFsmId only), its poller, and how the driver uses the samples."""
 
 import json
+import logging
+import socket
 import threading
 import time
 from pathlib import Path
@@ -164,6 +166,7 @@ def closing():
 
 def _hardware_node(sdk, monkeypatch, closing, clock):
     monkeypatch.setattr(rnc1, "device_identity", lambda iface, body_ip: f"g1-mac:{iface}")
+    monkeypatch.setattr(socket, "if_nameindex", lambda: [(1, "lo"), (2, "fake0")])
     env = {
         "UNITREE_G1_BACKEND": "hardware", "DDS_NETWORK_INTERFACE": "fake0",
         "UNITREE_G1_FSM_ALLOWLIST": "500",
@@ -208,6 +211,49 @@ def test_hardware_build_node_polls_the_fsm_for_grants(sdk, monkeypatch, closing,
     assert sdk.motion_constructed == [] and sdk.motion_calls == []
     node.close()
     assert POLLER_THREAD not in {t.name for t in threading.enumerate()}
+
+
+@pytest.mark.parametrize(
+    "iface, fault",
+    [
+        (None, "network_interface_unset"),
+        ("", "network_interface_unset"),
+        (" \t", "network_interface_unset"),
+        ("fake1", "network_interface_unknown:fake1"),
+        ("fake", "network_interface_unknown:fake"),
+        (" fake0", "network_interface_unknown: fake0"),
+    ],
+)
+def test_hardware_build_node_without_a_named_interface_faults_before_dds(
+    sdk, monkeypatch, closing, caplog, iface, fault,
+):
+    monkeypatch.setattr(socket, "if_nameindex", lambda: [(1, "lo"), (2, "fake0")])
+    env = {"UNITREE_G1_BACKEND": "hardware", "UNITREE_G1_FSM_ALLOWLIST": "500"}
+    if iface is not None:
+        env["DDS_NETWORK_INTERFACE"] = iface
+    with caplog.at_level(logging.ERROR, logger="unitree_g1_node.rnc1"):
+        node = rnc1.build_node(env)
+    closing.append(node)
+    assert POLLER_THREAD not in {t.name for t in threading.enumerate()}
+    _tick(node, lambda *a: None)
+    status = node.status()
+    assert (status["state"], status["fault"]) == ("FAULT", fault)
+    assert (status["backend"], status["device_id"], status["recoverable"]) == ("hardware", None, False)
+    assert sdk.factory_init == []
+    assert sdk.publishers == [] and sdk.subscribers == [] and sdk.rpc_clients == []
+    assert "DDS_NETWORK_INTERFACE" in caplog.text
+
+
+@pytest.mark.parametrize("iface", [None, "", "fake1"])
+def test_fake_build_node_ignores_the_interface(closing, iface):
+    env = {"UNITREE_G1_BACKEND": "fake"}
+    if iface is not None:
+        env["DDS_NETWORK_INTERFACE"] = iface
+    node = rnc1.build_node(env)
+    closing.append(node)
+    _tick(node, lambda *a: None)
+    status = node.status()
+    assert (status["backend"], status["fault"]) == ("fake", None)
 
 
 def test_fake_build_node_has_no_fsm_poller(closing):

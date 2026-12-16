@@ -48,7 +48,7 @@ python examples/client_only.py
 | `ROBOT_ID` | *(required)* | Instance ID used for `target` routing per SPEC-V1 §6.1. |
 | `HEARTBEAT_TIMEOUT_MS` | `500` | Deadman watchdog timeout in milliseconds (`0` disables). |
 | `DDS_DOMAIN_ID` | `0` | CycloneDDS domain ID for real G1 hardware. |
-| `DDS_NETWORK_INTERFACE` | `""` | Optional NIC name (e.g. `eno1`); empty = auto. |
+| `DDS_NETWORK_INTERFACE` | `""` | Optional NIC name (e.g. `eno1`); empty = auto. With `UNITREE_G1_RNC1=1` and `UNITREE_G1_BACKEND=hardware` it must name an existing NIC, otherwise the driver opens no DDS and reports FAULT. |
 | `STATE_DOWNSAMPLE_HZ` | `50` | Max publish rate for `robot.state` (`lowstate`) stream. |
 | `FSM_POLL_HZ` | `5` | Poll rate for `robot.state.fsm` stream. |
 | `UNITREE_G1_MUJOCO_SIM` | `0` | Set `1` to enable the in-process 29-DOF `MujocoG1Sim` backend. |

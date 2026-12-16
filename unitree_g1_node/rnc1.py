@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import os
+import socket
 import time
 import uuid
 from collections import OrderedDict
@@ -796,10 +797,21 @@ def _fake_injection(env, key: str, parse, upper: float) -> tuple[object, str | N
     return value, None
 
 
+def _interface_fault(iface: str) -> str | None:
+    """Why DDS must not open on ``iface``, or None when it names an interface of this host."""
+    if not iface.strip():
+        return "network_interface_unset"
+    if iface not in {name for _, name in socket.if_nameindex()}:
+        return f"network_interface_unknown:{iface}"
+    return None
+
+
 def build_node(environ=None, *, clock: Callable[[], int] = time.monotonic_ns) -> Rnc1G1Node:
     """Build the RNC/1 node from environment variables.
 
-    A missing or invalid backend constructs nothing and the node reports FAULT.
+    A missing or invalid backend constructs nothing and the node reports FAULT. So does
+    ``hardware`` unless ``DDS_NETWORK_INTERFACE`` names an existing interface (an empty
+    name would leave the choice to DDS).
     ``fake`` simulates the arm overlay in process and never imports unitree_sdk2py;
     ``UNITREE_G1_FAKE_DROP_TELEMETRY_AFTER_S`` and ``UNITREE_G1_FAKE_FAIL_WRITES_AFTER``
     inject its faults.
@@ -853,18 +865,25 @@ def build_node(environ=None, *, clock: Callable[[], int] = time.monotonic_ns) ->
     elif backend == "hardware":
         backend_kind = "hardware"
         identity = lambda: device_identity(iface, body_ip)  # noqa: E731
-        try:
-            from ._arm_sdk import ArmSdkDex1Controller, DdsArmSdkBackend
-            from ._lowstate_sub import make_lowstate_subscriber
-            from unitree_sdk2py.core.channel import ChannelFactoryInitialize  # noqa: PLC0415
+        interface_fault = _interface_fault(iface)
+        if interface_fault is not None:
+            logger.error(
+                "hardware backend refused: DDS_NETWORK_INTERFACE=%r must name an existing interface", iface,
+            )
+            init_fault = interface_fault
+        else:
+            try:
+                from ._arm_sdk import ArmSdkDex1Controller, DdsArmSdkBackend
+                from ._lowstate_sub import make_lowstate_subscriber
+                from unitree_sdk2py.core.channel import ChannelFactoryInitialize  # noqa: PLC0415
 
-            ChannelFactoryInitialize(int(env.get("DDS_DOMAIN_ID", "0")), iface)
-            lowstate_sub = make_lowstate_subscriber()
-            controller = ArmSdkDex1Controller(arm_sdk=DdsArmSdkBackend(lowstate_sub))
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("hardware backend init failed")
-            controller = None
-            init_fault = f"backend_init_failed: {exc}"
+                ChannelFactoryInitialize(int(env.get("DDS_DOMAIN_ID", "0")), iface)
+                lowstate_sub = make_lowstate_subscriber()
+                controller = ArmSdkDex1Controller(arm_sdk=DdsArmSdkBackend(lowstate_sub))
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("hardware backend init failed")
+                controller = None
+                init_fault = f"backend_init_failed: {exc}"
         if controller is not None:
             fsm_sample, on_close = _start_fsm_poller(clock)
     else:
