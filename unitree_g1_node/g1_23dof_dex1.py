@@ -49,9 +49,12 @@ DEFAULT_WORKSPACE_BOUNDS = ((-0.09, 0.34), (-0.40, 0.40), (-0.03, 0.45))
 # Per arm: (name, its five joints in the 25-value stream). The waist is index 12.
 _ARMS = (("left", slice(13, 18)), ("right", slice(18, 23)))
 _WAIST = 12
-# An arm the box held moves at most this much per joint and step until it is within one step of its target:
-# the gate's approach rate, 0.3 rad/s at the 50 Hz stream (P5 re-review N2). Its target ran ahead meanwhile.
-CATCH_UP_RAD_PER_TICK = 0.006
+# A step spends at most the time since the guard last stepped, capped at one nominal tick of the 50 Hz stream:
+# a backlog of calls after a stall never buys a larger step (dorobot-review #380, ruling F-r).
+NOMINAL_TICK_NS = 20_000_000
+# An arm the box held moves at most this fast per joint until a step lands on its target, the last one
+# included: the gate's approach rate (P5 re-review N2). Its target ran ahead meanwhile.
+CATCH_UP_RAD_PER_S = 0.3
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,7 @@ class SafetyGuard:
         self._last_command: np.ndarray | None = None
         self._ramp_tick = 4
         self._catching_up = [False] * len(_ARMS)  # per arm: held by the box, not yet back at its target
+        self._last_step_ns: int | None = None  # when the guard last stepped; None before its first step
         self.safety_state = "FROZEN_LOST"
         self._estopped = False
 
@@ -142,22 +146,27 @@ class SafetyGuard:
 
         bounded = np.clip(target, _JOINT_MIN, _JOINT_MAX)
         self._ramp_tick = min(4, self._ramp_tick + 1)
-        max_step = self._max_delta * self._ramp_tick / 4
+        elapsed_ns = (
+            NOMINAL_TICK_NS if self._last_step_ns is None
+            else min(max(now_ns - self._last_step_ns, 0), NOMINAL_TICK_NS)
+        )
+        self._last_step_ns = now_ns
+        max_step = self._max_delta * self._ramp_tick / 4 * elapsed_ns / NOMINAL_TICK_NS
+        catch_up_step = CATCH_UP_RAD_PER_S * elapsed_ns / 1e9
         delta = bounded - self._last_command
         limit = np.full(delta.shape, max_step)
         for arm, (_, joints) in enumerate(_ARMS):
             if self._catching_up[arm]:
-                if np.abs(delta[joints]).max() <= CATCH_UP_RAD_PER_TICK:
-                    self._catching_up[arm] = False  # within one step: it follows as usual from here
-                else:
-                    limit[joints] = min(max_step, CATCH_UP_RAD_PER_TICK)
+                limit[joints] = min(max_step, catch_up_step)
         applied_delta = np.clip(delta, -limit, limit)
         candidate = (self._last_command + applied_delta).astype(np.float32)
         # Check the actuator trajectory independently of source-supplied wrist poses.
         held = self._hold_outward_arms(candidate)
-        for arm, (name, _) in enumerate(_ARMS):
+        for arm, (name, joints) in enumerate(_ARMS):
             if name in held:
                 self._catching_up[arm] = True
+            elif self._catching_up[arm] and np.array_equal(applied_delta[joints], delta[joints]):
+                self._catching_up[arm] = False  # this step landed on its target: it follows as usual from here
         if len(held) == len(_ARMS):
             return self._result("CLAMPED", "workspace")  # nothing moves, as before
         self._last_command = candidate

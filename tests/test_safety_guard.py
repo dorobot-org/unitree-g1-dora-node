@@ -1,3 +1,5 @@
+import itertools
+
 import numpy as np
 import pytest
 
@@ -24,10 +26,16 @@ def test_canonical_joint_order():
     )
 
 
+TICK_NS = 20_000_000
+# Every call one nominal 20 ms tick after the one before: the guard's step limits are per unit of time (ruling F-r).
+_clock = itertools.count(1_000_000_000, TICK_NS)
+
+
 def filter_frame(guard, target, *, tracking="OK", age_ms=0, wrists=None):
+    now_ns = next(_clock)
     return guard.filter_command(
         target, np.zeros(25, dtype=np.float32), tracking_state=tracking,
-        now_ns=1_000_000_000, frame_ts_ns=1_000_000_000 - age_ms * 1_000_000,
+        now_ns=now_ns, frame_ts_ns=now_ns - age_ms * 1_000_000,
         wrist_poses_6d=wrists,
     )
 
@@ -68,7 +76,7 @@ def test_robot_fk_rejects_wrist_behind_torso_or_above_work_area(start_pitch, tar
     target[13] = target_pitch
     accepted = guard.filter_command(current, current, tracking_state="OK", now_ns=0, frame_ts_ns=0)
     assert accepted.safety_state == "ACTIVE"
-    result = guard.filter_command(target, current, tracking_state="OK", now_ns=1, frame_ts_ns=1)
+    result = guard.filter_command(target, current, tracking_state="OK", now_ns=TICK_NS, frame_ts_ns=TICK_NS)
     assert result.reason == "workspace:left"  # only the left arm moved: only it is held
     np.testing.assert_array_equal(result.command_25, current)
 
@@ -92,6 +100,20 @@ def test_freeze_and_ramp_recovery(tracking, age_ms, state):
     assert first.command_25[13] - second.command_25[13] == pytest.approx(0.04)
 
 
+def test_a_step_spends_the_time_since_the_last_step_capped_at_one_tick():
+    """Ruling F-r: a stall does not save up motion, and calls bunched after it share one tick's step."""
+    guard = SafetyGuard()
+    target = np.ones(25)
+    steps = []
+    for now_ms in (1000, 1100, 1100, 1105, 1110, 1130):  # first, after 100 ms, same instant, 5, 5, 20
+        result = guard.filter_command(
+            target, np.zeros(25, dtype=np.float32), tracking_state="OK",
+            now_ns=now_ms * 1_000_000, frame_ts_ns=now_ms * 1_000_000,
+        )
+        steps.append(float(result.command_25[13]))
+    assert np.diff([0.0, *steps]) == pytest.approx([0.08, 0.08, 0.0, 0.02, 0.02, 0.08])
+
+
 def test_estop_latches_and_invalid_target_cannot_escape_guard():
     guard = SafetyGuard()
     guard.estop()
@@ -113,9 +135,10 @@ def _arm_pose(pitch, roll, elbow, right=None):
 
 
 def _step(guard, target, current):
+    now_ns = next(_clock)
     return guard.filter_command(
         np.asarray(target, dtype=np.float32), np.asarray(current, dtype=np.float32),
-        tracking_state="OK", now_ns=0, frame_ts_ns=0,
+        tracking_state="OK", now_ns=now_ns, frame_ts_ns=now_ns,
     )
 
 
