@@ -89,7 +89,9 @@ stream. The wrist workspace is pelvis-relative and spans X −0.09 to 0.34 m,
 Y −0.40 to 0.40 m, and Z −0.03 to 0.45 m (no arm pose reaches below about
 −7 mm). Each wrist is judged on its own, against the box grown to contain where
 its command is now: a wrist outside may stay or move inward, never further out,
-and one wrist never holds back the other arm's step.
+and one wrist never holds back the other arm's step. An arm the box held then
+catches up with its target at 0.3 rad/s per joint, the gate's approach rate,
+before it follows at the slew limit again.
 
 `vendor.unitree.g1.teleop.disable` holds the last guarded pose in simulation.
 On hardware it holds the grippers and releases the arm overlay over about

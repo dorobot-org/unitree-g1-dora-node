@@ -176,9 +176,17 @@ def test_one_wrist_never_refuses_the_other_arms_step(arm):
     np.testing.assert_array_equal(result.command_25[out:out + 5], current[out:out + 5])
     assert result.command_25[other + 3] == pytest.approx(0.5)
     np.testing.assert_allclose(result.command_25[23:], [0.5, 0.5])
-    # The guard continues from what it let through.
+    # The guard continues from what it let through. The held arm then creeps toward its target at the
+    # approach rate (re-review N2), inside the box, until the box holds it again.
     again = _step(guard, target, current)
-    assert again.reason == f"workspace:{arm}" and again.command_25[other + 3] == pytest.approx(0.5)
+    assert again.command_25[other + 3] == pytest.approx(0.5)
+    assert again.command_25[out] == pytest.approx(current[out] + 0.006)
+    assert again.reason == "slew_limit"
+    for _ in range(100):
+        again = _step(guard, target, current)
+        assert again.reason in ("slew_limit", f"workspace:{arm}")
+        assert DEFAULT_WORKSPACE_BOUNDS[0][0] <= _wrist_positions(again.command_25)[0 if arm == "left" else 1][0]
+    assert again.reason == f"workspace:{arm}" and again.command_25[out] < 1.1
 
 
 def test_both_wrists_leaving_the_box_refuse_the_whole_step():
@@ -204,3 +212,47 @@ def test_a_waist_step_that_would_take_a_held_wrist_out_is_held_too():
     assert result.reason == "workspace:right"
     assert result.command_25[12] == pytest.approx(current[12])  # the waist is held
     assert result.command_25[16] == pytest.approx(0.8)  # the left arm still moves
+
+
+# -- an arm the box held catches up at the approach rate (P5 re-review N2) ----------------
+
+
+def test_an_arm_the_box_held_catches_up_at_the_approach_rate():
+    """Rear stand: the box holds the left arm while the target runs ahead. Once the target leads inward, the
+    arm moves at 0.006 rad per step (the gate's approach rate, 0.3 rad/s) until it is within one step of the
+    target, then follows at the slew limit again. Before: it caught up at 0.08 rad per step."""
+    current = _arm_pose(1.1, 0.0, 0.0, right=(0.0, 0.0, 0.6))  # the left wrist behind the box
+    guard = SafetyGuard()
+    outward = current.copy()
+    outward[13] = 1.15
+    for _ in range(5):
+        held = _step(guard, outward, current)
+        assert held.reason == "workspace:left" and held.command_25[13] == pytest.approx(1.1)
+    inward = current.copy()
+    inward[13] = 0.7  # 0.4 rad ahead, inward
+    inward[21] = 0.8  # the right arm's own step
+    steps, last = 0, held.command_25.copy()
+    while True:
+        result = _step(guard, inward, current)
+        moved = np.abs(result.command_25 - last)
+        last = result.command_25.copy()
+        steps += 1
+        if result.command_25[13] == pytest.approx(0.7):
+            break
+        assert (result.safety_state, result.reason) == ("CLAMPED", "slew_limit")
+        assert moved[13:18].max() <= 0.006 + 1e-6
+        assert steps < 100
+    assert steps == 67  # 0.4 rad at 0.006 rad per step
+    assert last[21] == pytest.approx(0.8)  # the other arm went at the slew limit, never held back
+    # Caught up: the arm follows as usual.
+    inward[13] = 0.5
+    result = _step(guard, inward, current)
+    assert result.command_25[13] == pytest.approx(0.7 - 0.08)
+
+
+def test_an_arm_the_box_never_held_follows_at_the_slew_limit():
+    current = _arm_pose(0.7, 0.0, 0.0)
+    target = current.copy()
+    target[13] = 0.3
+    result = _step(SafetyGuard(), target, current)
+    assert result.command_25[13] == pytest.approx(0.7 - 0.08)
