@@ -803,13 +803,19 @@ class Rnc1G1Node:
         self._last_applied_ns = action.capture_ns
 
     def _wrote(self, command) -> None:
-        """The controller's write of ``command`` returned: the time base of the guard and the ramps (ruling F-v)."""
-        self._last_write_ns = self._now_ns
+        """The controller's write of ``command`` returned: the time base of the guard and the ramps (ruling F-v).
+
+        Stamped with the clock read now, after the write returned, not with the tick's start: time spent inside
+        the tick (the reads, a slow write) is not credited to the next step again (dorobot-review #384)."""
+        written_ns = self._clock()
+        self._last_write_ns = written_ns
         if self._guard is not None:
-            self._guard.wrote(command, self._now_ns)
+            self._guard.wrote(command, written_ns)
 
     def _write_budget_ns(self, now_ns: int) -> int:
-        """The time the next write may spend: since the last write, capped at one tick (a whole tick before any)."""
+        """The time the next write may spend: since the last write, capped at one tick (a whole tick before any).
+
+        ``now_ns`` is read at or before the step it pays for (the tick's start): it can only undercount."""
         if self._last_write_ns is None:
             return _RAMP_STEP_NS
         return min(max(now_ns - self._last_write_ns, 0), _RAMP_STEP_NS)

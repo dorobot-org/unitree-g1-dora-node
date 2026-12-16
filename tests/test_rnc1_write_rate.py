@@ -267,3 +267,99 @@ def test_a_tick_that_wrote_nothing_does_not_count():
     _pair(rig, target, 5, rig.clock())
     assert len(rig.writes) == 1
     assert abs(rig.writes[-1][0][16] - start[16]) == pytest.approx(0.08, abs=1e-6)
+
+
+# -- time spent inside a tick (dorobot-review #384) --------------------------------------------------------------
+
+DELAY_MS = 15
+POINTS = ("before_read", "read_to_write", "inside_write")
+
+
+def _delay_next(rig, point, ms=DELAY_MS):
+    """Arm a one-shot delay in the next tick: the clock advances by ``ms`` ms
+
+    - ``before_read``: just before the telemetry read (dorobot-review #384's method);
+    - ``read_to_write``: after the read, just before the controller writes;
+    - ``inside_write``: inside the backend write, before the target lands (a slow write)."""
+    armed = [True]
+
+    def delayed(original):
+        def call(*args, **kwargs):
+            if armed[0]:
+                armed[0] = False
+                rig.clock.advance(ms)
+            return original(*args, **kwargs)
+        return call
+
+    if point == "before_read":
+        rig.node._read_telemetry = delayed(rig.node._read_telemetry)
+    elif point == "read_to_write":
+        for name in ("tick", "apply"):
+            setattr(rig.controller, name, delayed(getattr(rig.controller, name)))
+    else:
+        rig.arm.write, rig.arm.write_frozen = delayed(rig.arm.write), delayed(rig.arm.write_frozen)
+
+
+@pytest.mark.parametrize("point", POINTS)
+@pytest.mark.parametrize("writer", ["hold", "action"])
+@pytest.mark.parametrize(("case", "lead", "rate"), [
+    ("catch_up", 0.4, CATCH_UP_RATE),
+    ("last_small_step", 0.004, CATCH_UP_RATE),
+    ("ordinary", 0.4, SLEW_RATE),
+])
+def test_time_spent_inside_a_tick_is_not_credited_again(case, lead, rate, writer, point):
+    """A write that lands 15 ms into its tick, then action+tick 5 ms after it: 5 ms of motion, judged by the times
+    the two writes reached the backend. Before: a whole tick, 1.2, 0.8 and 16 rad/s."""
+    rig, target = (_ordinary_ahead if case == "ordinary" else _held_then_ahead)(lead)
+    _delay_next(rig, point)
+    log = _record_writes(rig)
+    if writer == "hold":
+        _tick(rig, 5)  # no new action: the held target is written again
+    else:
+        _pair(rig, target, 5, rig.clock())
+    assert len(log) == 1 and log[0][0] == rig.clock()  # it landed 15 ms into the tick
+    _pair(rig, target, 5, rig.clock())
+    assert len(log) == 2
+    assert _peak(log, 1) <= rate + EPS
+
+
+@pytest.mark.parametrize("point", POINTS)
+def test_the_ramp_in_budget_starts_when_the_write_landed(point):
+    rig = Rig()
+    rig.arm.pose[:] = arm_pose(0.7, 0.0, 0.3)
+    rig.grant("g-1")
+    hold = rig.arm.pose.copy()
+    rig.follow("g-1", 3, target=hold)
+    _delay_next(rig, point)
+    log = _record_writes(rig)
+    _pair(rig, hold, 5, rig.clock())
+    _pair(rig, hold, 5, rig.clock())
+    assert len(log) == 2 and _peak(log, 2) <= WEIGHT_RATE + EPS
+
+
+@pytest.mark.parametrize("point", POINTS)
+def test_the_hand_back_budget_starts_when_the_write_landed(point):
+    rig = Rig()
+    rig.grant("g-1")
+    rig.follow("g-1", 30)
+    rig.send("mode", request(rig, None, id="hb-1"))
+    rig.tick()
+    _delay_next(rig, point)
+    log = _record_writes(rig)
+    _tick(rig, 5)
+    _tick(rig, 5)
+    assert len(log) == 2 and _peak(log, 2) <= WEIGHT_RATE + EPS
+
+
+@pytest.mark.parametrize("point", POINTS)
+def test_a_new_grant_after_a_stop_starts_when_the_frozen_write_landed(point):
+    rig, target = _ordinary_ahead(0.4)
+    rig.send("estop", {"id": "e-1", "reason": "op"})
+    rig.send("release", {"id": "r-1", "estop_id": "e-1", "latch_id": rig.status.get("latch_id")})
+    rig.tick(50)
+    _delay_next(rig, point)
+    log = _record_writes(rig)
+    _tick(rig, 5)  # a frozen write, 15 ms into its tick
+    rig.grant("g-2")
+    _pair(rig, target, 5, rig.clock(), grant_id="g-2")
+    assert len(log) == 2 and _peak(log, 1) <= SLEW_RATE + EPS
