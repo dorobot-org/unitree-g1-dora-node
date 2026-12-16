@@ -71,7 +71,9 @@ def test_status_has_all_keys_and_estop_id_key_always_present():
     assert set(first) == KEYS and len(KEYS) == 21
     assert first["estop_id"] is None and first["latch_id"] is None and first["epoch"] == 0
     assert first["claim_id"] is None and first["recover_token"] is None
-    assert first["limits"] == {"max_delta_rad": 0.08, "fsm_allowlist": [500], "clamp_ticks": 0}
+    assert first["limits"] == {
+        "max_delta_rad": 0.08, "fsm_allowlist": [500], "clamp_ticks": 0, "workspace_refusals": 0,
+    }
     assert first["recoverable"] is False and first["backend"] == "fake"
 
 

@@ -41,9 +41,14 @@ _JOINT_MIN, _JOINT_MAX = np.array([joint[1:] for joint in _JOINTS], dtype=np.flo
 # Public per-joint limits of the 25-value stream (read-only use outside this module).
 JOINT_MIN_25, JOINT_MAX_25 = _JOINT_MIN, _JOINT_MAX
 
-# Pelvis-relative wrist envelope in meters. Limit rearward and overhead reach
-# and keep wrists above the hip plane while allowing the neutral standing pose.
-DEFAULT_WORKSPACE_BOUNDS = ((-0.09, 0.34), (-0.40, 0.40), (0.0, 0.45))
+# Pelvis-relative wrist envelope in meters. Limit rearward and overhead reach.
+# The floor lies 3 cm below the hip plane: no arm pose puts a wrist lower than
+# about -7 mm, and a robot standing with its arms hanging has its wrists about
+# 5 mm below the hip plane (P5 final review C1).
+DEFAULT_WORKSPACE_BOUNDS = ((-0.09, 0.34), (-0.40, 0.40), (-0.03, 0.45))
+# Per arm: (name, its five joints in the 25-value stream). The waist is index 12.
+_ARMS = (("left", slice(13, 18)), ("right", slice(18, 23)))
+_WAIST = 12
 
 
 @dataclass(frozen=True)
@@ -137,15 +142,48 @@ class SafetyGuard:
         applied_delta = np.clip(delta, -max_step, max_step)
         candidate = (self._last_command + applied_delta).astype(np.float32)
         # Check the actuator trajectory independently of source-supplied wrist poses.
-        midpoint = (self._last_command + candidate) * 0.5
-        if not all(self.wrists_in_workspace(_wrist_positions(pose)) for pose in (midpoint, candidate)):
-            return self._result("CLAMPED", "workspace")
+        held = self._hold_outward_arms(candidate)
+        if len(held) == len(_ARMS):
+            return self._result("CLAMPED", "workspace")  # nothing moves, as before
         self._last_command = candidate
+        if held:
+            return self._result("CLAMPED", f"workspace:{held[0]}")
         if np.any(bounded != target):
             return self._result("CLAMPED", "joint_limit")
         if np.any(applied_delta != delta):
             return self._result("CLAMPED", "slew_limit")
         return self._result("ACTIVE", "")
+
+    def _hold_outward_arms(self, candidate: np.ndarray) -> list[str]:
+        """Hold back, in ``candidate``, each arm whose step would take its wrist out of the box or further out.
+
+        Each wrist is judged against the box grown to contain where the last command put it: a wrist that is
+        outside may stay or move inward, never further out (as xr_teleop's clutch does with its anchor). The
+        midpoint of the step is checked as well. A wrist depends only on the waist and its own arm, so one
+        wrist never holds back the other arm's step. If a held arm's wrist would still leave its box, the waist
+        step is to blame and is held too; the other arm is then judged again. Returns the held arms' names.
+        """
+        last = self._last_command
+        now = _wrist_positions(last)
+        lower = np.minimum(self._workspace_min, now)
+        upper = np.maximum(self._workspace_max, now)
+
+        def leaves(arm: int) -> bool:
+            for pose in ((last + candidate) * 0.5, candidate):
+                wrist = _wrist_positions(pose)[arm]
+                if np.any(wrist < lower[arm]) or np.any(wrist > upper[arm]):
+                    return True
+            return False
+
+        held: list[int] = []
+        while True:
+            for arm, (_, joints) in enumerate(_ARMS):
+                if arm not in held and leaves(arm):
+                    held.append(arm)
+                    candidate[joints] = last[joints]
+            if candidate[_WAIST] == last[_WAIST] or not any(leaves(arm) for arm in held):
+                return [_ARMS[arm][0] for arm in sorted(held)]
+            candidate[_WAIST] = last[_WAIST]  # then the arms still moving are judged again
 
     def wrists_in_workspace(self, positions: np.ndarray) -> bool:
         return bool(np.all((positions >= self._workspace_min) & (positions <= self._workspace_max)))

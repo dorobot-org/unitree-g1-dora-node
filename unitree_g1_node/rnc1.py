@@ -28,6 +28,10 @@ duration of the RPC, and a mode that was left and re-entered between two reading
 not noticed. An id that cannot be read is logged but is no FAULT: one failed RPC
 must not end the commands.
 
+While following, a step that would take a wrist out of the workspace box (or further out) holds that arm
+where it is; the other arm still moves (``SafetyGuard``). Each such step is counted in
+``limits.workspace_refusals`` and logged at most once a second.
+
 Every latch, and every change of its ``estop_id`` while latched, gets a new
 driver-minted ``latch_id``, reported in ``robot_status``. A release must name
 both the current ``estop_id`` and the current ``latch_id``, so a release sent
@@ -75,6 +79,7 @@ _ID_HISTORY = 1024
 _TELEMETRY_GRACE_NS = 1500 * _MS
 _RECOVER_FRESH_NS = 500 * _MS
 _ERROR_LOG_INTERVAL_NS = 5000 * _MS
+_WORKSPACE_LOG_INTERVAL_NS = 1000 * _MS
 # Bounds for the fake backend's fault injection (a week; a billion writes).
 _FAKE_DROP_MAX_S = 7 * 24 * 3600.0
 _FAKE_FAIL_WRITES_MAX = 1_000_000_000
@@ -198,6 +203,9 @@ class Rnc1G1Node:
         self._release_id: str | None = None
         self._epoch = 0
         self._clamp_ticks = 0
+        # Steps the workspace box held back, one arm or both (P5 final review C1); logged at most once a second.
+        self._workspace_refusals = 0
+        self._next_workspace_log_ns: int | None = None
 
         self._mode: str | None = None
         self._mode_id: str | None = None
@@ -280,6 +288,7 @@ class Rnc1G1Node:
                 "max_delta_rad": self._max_delta_rad,
                 "fsm_allowlist": sorted(self._fsm_allowlist),
                 "clamp_ticks": self._clamp_ticks,
+                "workspace_refusals": self._workspace_refusals,
             },
             "ts_ns": self._utc(),
         }
@@ -287,7 +296,10 @@ class Rnc1G1Node:
     def _publish_status(self, send_output, now_ns: int, *, force: bool = False) -> None:
         status = self.status()
         key_view = {k: v for k, v in status.items() if k not in _VOLATILE_KEYS}
-        key_view["limits"] = {k: v for k, v in status["limits"].items() if k != "clamp_ticks"}
+        # The counters ride along with the next status; they never force one.
+        key_view["limits"] = {
+            k: v for k, v in status["limits"].items() if k not in ("clamp_ticks", "workspace_refusals")
+        }
         key = json.dumps(key_view, sort_keys=True)
         due = self._next_status_ns is None or now_ns >= self._next_status_ns
         if not (force or due or key != self._last_status_key):
@@ -736,6 +748,9 @@ class Rnc1G1Node:
             # A capture up to 50 ms ahead (allowed on receipt) counts as age 0.
             tracking_state="OK", now_ns=now_ns, frame_ts_ns=min(action.capture_ns, now_ns),
         )
+        if result.reason.startswith("workspace"):
+            self._workspace_refused(result.reason, now_ns)
+        # "workspace" alone: both arms were held, nothing moved. Before the first write that starts nothing.
         applies = result.safety_state in ("ACTIVE", "CLAMPED") and (
             self._controller.holding or result.reason != "workspace"
         )
@@ -757,6 +772,20 @@ class Rnc1G1Node:
         else:
             self._controller.apply(result.command_25, self._ramp_ns)
         self._last_applied_ns = action.capture_ns
+
+    def _workspace_refused(self, reason: str, now_ns: int) -> None:
+        """Count a step that the workspace box held back, and log it at most once a second."""
+        self._workspace_refusals += 1
+        if self._next_workspace_log_ns is not None and now_ns < self._next_workspace_log_ns:
+            return
+        self._next_workspace_log_ns = now_ns + _WORKSPACE_LOG_INTERVAL_NS
+        arm = reason.partition(":")[2]
+        held = (f"the {arm} arm", "it is", "its wrist") if arm else ("both arms", "they are", "their wrists")
+        logger.warning(
+            "the workspace box holds %s where %s: the step would take %s out of the box, or further out "
+            "(steps held so far: %d; logged at most once a second)",
+            *held, self._workspace_refusals,
+        )
 
     def _track_telemetry(self, now_ns: int, telemetry) -> None:
         """The dropout grace, and the fresh-telemetry window that makes a FAULT recoverable.
