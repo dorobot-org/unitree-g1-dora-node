@@ -20,11 +20,13 @@ On the hardware backend the robot's motion mode (the FSM id) must stay in the
 allowlist while the arm overlay is in use: following, holding, frozen after a stop
 or ramping out. When the robot leaves it, for example because the spotter damps it
 with the remote, the driver enters FAULT ``fsm_left_allowlist:<id>`` and writes
-nothing more. Recovery from any hardware fault also needs an allowed id read at most
-1 s ago, because the re-confirming freeze is a write. The id is read every 0.5 s, so
-the reaction takes up to about 0.5 s plus the duration of the RPC, and a mode that
-was left and re-entered between two readings is not noticed. An id that cannot be
-read is logged but is no FAULT: one failed RPC must not let go of the arm.
+nothing more. It only stops sending: it does not take the weight back to 0, so the
+robot may go on executing the last message. Recovery from any hardware fault also
+needs an allowed id read at most 1 s ago, because the re-confirming freeze is a
+write. The id is read every 0.5 s, so the reaction takes up to about 0.5 s plus the
+duration of the RPC, and a mode that was left and re-entered between two readings is
+not noticed. An id that cannot be read is logged but is no FAULT: one failed RPC
+must not end the commands.
 
 Every latch, and every change of its ``estop_id`` while latched, gets a new
 driver-minted ``latch_id``, reported in ``robot_status``. A release must name
@@ -642,7 +644,8 @@ class Rnc1G1Node:
             return
         self._fsm_unreadable = False
         if fsm_id not in self._fsm_allowlist:
-            logger.error("the robot left the allowed motion mode (FSM id %d); letting go of the arm", fsm_id)
+            logger.error(
+                "the robot left the allowed motion mode (FSM id %d); no longer commanding the arm", fsm_id)
             self._enter_fault(f"fsm_left_allowlist:{fsm_id}")
 
     def _hand_back(self, request_id: str) -> None:

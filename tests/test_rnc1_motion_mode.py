@@ -167,7 +167,7 @@ ACTIVE = {
 
 
 @pytest.mark.parametrize("state", ACTIVE)
-def test_leaving_the_allowed_mode_lets_go_of_the_arm_for_good(rig, state):
+def test_leaving_the_allowed_mode_ends_the_commands_for_good(rig, state):
     ACTIVE[state](rig)
     before = rig.status
     writes = rig.sent_writes
@@ -187,6 +187,18 @@ def test_leaving_the_allowed_mode_lets_go_of_the_arm_for_good(rig, state):
     assert rig.sent_writes == writes
     assert rig.status["fault"] == LEFT and rig.status["recoverable"] is False
     assert rig.status["epoch"] == status["epoch"]
+
+
+def test_the_log_claims_no_more_than_the_driver_does(rig, caplog):
+    """It stops sending. It does not take the weight back, so the robot may go on with the last message."""
+    _following(rig)
+    last = rig.last_arm()
+    with caplog.at_level(logging.ERROR, logger="unitree_g1_node.rnc1"):
+        rig.motion_mode_read(DAMP)
+        rig.tick(10)
+    (text,) = [r.getMessage() for r in caplog.records if "motion mode" in r.getMessage()]
+    assert text == f"the robot left the allowed motion mode (FSM id {DAMP}); no longer commanding the arm"
+    assert rig.last_arm() == last and last[0] > 0.0
 
 
 def test_the_driver_notices_within_one_poll_period(rig):
@@ -360,7 +372,7 @@ def test_every_hardware_fault_needs_an_allowed_mode_to_recover(rig, cause):
 
 @pytest.mark.parametrize("state", ACTIVE)
 @pytest.mark.parametrize("failure", [NO_ID, TimeoutError("rpc"), "stale"], ids=["error", "timeout", "stale"])
-def test_an_unreadable_mode_does_not_let_go_of_the_arm(rig, caplog, state, failure):
+def test_an_unreadable_mode_does_not_end_the_commands(rig, caplog, state, failure):
     ACTIVE[state](rig)
     if state in ("dropout", "ramping_out", "zero_weight"):
         ticks = 1  # these end by themselves
