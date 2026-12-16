@@ -5,10 +5,12 @@ consecutive written values by the clock at which they were written: after a sche
 action+tick pairs handled 5 ms apart must not spend more motion than the time that passed.
 """
 
+import itertools
+
 import numpy as np
 import pyarrow as pa
 import pytest
-from test_rnc1_mode import MS, Rig, action
+from test_rnc1_mode import MS, Rig, action, request
 from test_rnc1_workspace import _outward, arm_pose
 
 ARM = slice(13, 23)
@@ -17,9 +19,9 @@ SLEW_RATE = 0.08 / 0.020  # rad/s: 0.08 rad per nominal 20 ms tick
 EPS = 1e-4
 
 
-def _pair(rig, target, gap_ms, capture_ns):
+def _pair(rig, target, gap_ms, capture_ns, grant_id="g-1"):
     rig.clock.advance(gap_ms)
-    action(rig, "g-1", target, capture_ns=capture_ns)
+    action(rig, grant_id, target, capture_ns=capture_ns)
     rig.node.on_event({"type": "INPUT", "id": "tick", "value": pa.array([], type=pa.null()), "metadata": {}}, rig.out)
     return rig.clock(), rig.writes[-1][0][ARM].astype(float)
 
@@ -126,3 +128,142 @@ def test_the_soft_start_after_a_freeze_ramps_by_real_time(spacing_ms):
     moved = _after_a_freeze(spacing_ms)
     for window_ms, bound in one_tick_later.items():
         assert moved[window_ms] <= bound + 1e-5, moved
+
+
+# -- every backend write counts: hold writes between actions (dorobot-review #382, ruling F-v) --------------------
+
+
+def _record_writes(rig):
+    """Every write that reaches the backend, at the clock it happened: (ns, the ten arm joints, weight)."""
+    log = []
+    write, write_frozen = rig.arm.write, rig.arm.write_frozen
+
+    def timed_write(pose, weight, **kwargs):
+        write(pose, weight, **kwargs)
+        log.append((rig.clock(), pose[ARM].astype(float), weight))
+
+    def timed_write_frozen(pose, weight):
+        write_frozen(pose, weight)
+        log.append((rig.clock(), pose[ARM].astype(float), weight))
+
+    rig.arm.write, rig.arm.write_frozen = timed_write, timed_write_frozen
+    return log
+
+
+def _tick(rig, gap_ms):
+    rig.clock.advance(gap_ms)
+    rig.node.on_event({"type": "INPUT", "id": "tick", "value": pa.array([], type=pa.null()), "metadata": {}}, rig.out)
+
+
+def _peak(log, column):
+    """The highest rate between consecutive backend writes, per second: joints (1) or weight (2)."""
+    rates = []
+    for (t0, *a), (t1, *b) in itertools.pairwise(log):
+        change = float(np.abs(np.asarray(b[column - 1]) - np.asarray(a[column - 1])).max())
+        rates.append(change / ((t1 - t0) / 1e9) if t1 > t0 else (0.0 if change == 0 else np.inf))
+    return max(rates)
+
+
+def _hold_then_act(rig, target, rounds):
+    """Each round: a tick with no new action (the backend gets the old target again), 5 ms later action+tick."""
+    for _ in range(rounds):
+        before = len(rig.writes)
+        _tick(rig, 15)
+        assert len(rig.writes) == before + 1  # the hold write happened
+        _pair(rig, target, 5, rig.clock())
+
+
+def _ordinary_ahead(lead):
+    rig = Rig()
+    rig.arm.pose[:] = arm_pose(0.7, 0.0, 0.3)
+    rig.grant("g-1")
+    rig.follow("g-1", 40, target=rig.arm.pose.copy())
+    target = rig.writes[-1][0].copy()
+    target[16] -= lead
+    return rig, target
+
+
+@pytest.mark.parametrize(("case", "lead", "rate"), [
+    ("catch_up", 0.4, CATCH_UP_RATE),
+    ("last_small_step", 0.004, CATCH_UP_RATE),
+    ("ordinary", 0.4, SLEW_RATE),
+])
+def test_a_hold_write_between_two_actions_counts_as_a_write(case, lead, rate):
+    """The step after a hold write spends the time since that write, not since the guard's last step.
+
+    Before: 1.2 rad/s (catch-up), 0.8 rad/s (last small step) and 16 rad/s (ordinary) 5 ms after the hold write."""
+    rig, target = (_ordinary_ahead if case == "ordinary" else _held_then_ahead)(lead)
+    log = _record_writes(rig)
+    _hold_then_act(rig, target, 10)
+    assert _peak(log, 1) <= rate + EPS
+    assert np.abs(log[-1][1] - log[0][1]).max() > 0  # it still moves
+    if case == "last_small_step":
+        assert log[-1][1][0] == pytest.approx(target[13], abs=1e-6)  # and lands on its target
+
+
+WEIGHT_RATE = 1 / 0.5  # the overlay weight ramps over 0.5 s, in and out
+
+
+@pytest.mark.parametrize("rhythm", RHYTHMS)
+def test_the_hand_back_ramp_runs_by_real_time(rhythm):
+    """The ramp-out lowers the weight by 1/25 per 20 ms tick of real time, not per tick event."""
+    gaps, stall = RHYTHMS[rhythm]
+    rig = Rig()
+    rig.grant("g-1")
+    rig.follow("g-1", 30)
+    assert rig.writes[-1][1] == 1.0
+    rig.send("mode", request(rig, None, id="hb-1"))
+    log = _record_writes(rig)
+    rig.clock.advance(stall)
+    for gap in [*gaps, *[20] * 40]:
+        _tick(rig, gap)
+    assert _peak(log, 2) <= WEIGHT_RATE + EPS
+    assert rig.status["mode"] is None and log[-1][2] == 0.0  # it still completes
+
+
+@pytest.mark.parametrize("rhythm", RHYTHMS)
+def test_the_ramp_in_runs_by_real_time(rhythm):
+    """The ramp-in raises the weight over 0.5 s of real time, not over 25 applied actions."""
+    gaps, stall = RHYTHMS[rhythm]
+    rig = Rig()
+    rig.arm.pose[:] = arm_pose(0.7, 0.0, 0.3)
+    rig.grant("g-1")
+    hold = rig.arm.pose.copy()
+    rig.follow("g-1", 3, target=hold)
+    log = _record_writes(rig)
+    base = rig.clock()
+    rig.clock.advance(stall)
+    for i, gap in enumerate(gaps, 1):
+        _pair(rig, hold, gap, base + i * MS)
+    assert _peak(log, 2) <= WEIGHT_RATE + EPS
+    assert log[-1][2] > log[0][2]  # it still ramps in
+
+
+def test_frozen_writes_count_and_a_new_grant_starts_from_the_last_write():
+    """After a stop the frozen pose is written every tick; the first step of the next grant 5 ms after one of those
+    writes spends 5 ms. Before: the new guard credited a whole tick, 0.08 rad in 5 ms (16 rad/s)."""
+    rig, target = _ordinary_ahead(0.4)
+    rig.send("estop", {"id": "e-1", "reason": "op"})
+    rig.send("release", {"id": "r-1", "estop_id": "e-1", "latch_id": rig.status.get("latch_id")})
+    rig.tick(50)
+    rig.grant("g-2")
+    log = _record_writes(rig)
+    _tick(rig, 15)  # a frozen write
+    _pair(rig, target, 5, rig.clock(), grant_id="g-2")
+    assert len(log) == 2
+    assert _peak(log, 1) <= SLEW_RATE + EPS
+
+
+def test_a_tick_that_wrote_nothing_does_not_count():
+    """Granted but not yet holding, ticks write nothing: the first step still gets a whole tick."""
+    rig = Rig()
+    rig.arm.pose[:] = arm_pose(0.7, 0.0, 0.3)
+    rig.grant("g-1")
+    rig.tick(3)
+    assert not rig.writes
+    start = rig.arm.pose.copy()
+    target = start.copy()
+    target[16] -= 0.4
+    _pair(rig, target, 5, rig.clock())
+    assert len(rig.writes) == 1
+    assert abs(rig.writes[-1][0][16] - start[16]) == pytest.approx(0.08, abs=1e-6)

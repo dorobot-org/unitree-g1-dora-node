@@ -92,8 +92,9 @@ its command is now: a wrist outside may stay or move inward, never further out,
 and one wrist never holds back the other arm's step. An arm the box held then
 catches up with its target at 0.3 rad/s per joint, the gate's approach rate,
 before it follows at the slew limit again. Both limits are rates: a step spends
-the time since the guard last stepped, capped at one 20 ms tick, so commands
-bunched up after a stall never move an arm faster.
+the time since the last write to the arm (hold writes included), capped at one
+20 ms tick, so commands bunched up after a stall never move an arm faster. In
+RNC/1 mode the overlay's ramp-in and hand-back ramp-out are paced the same way.
 
 `vendor.unitree.g1.teleop.disable` holds the last guarded pose in simulation.
 On hardware it holds the grippers and releases the arm overlay over about

@@ -49,8 +49,8 @@ DEFAULT_WORKSPACE_BOUNDS = ((-0.09, 0.34), (-0.40, 0.40), (-0.03, 0.45))
 # Per arm: (name, its five joints in the 25-value stream). The waist is index 12.
 _ARMS = (("left", slice(13, 18)), ("right", slice(18, 23)))
 _WAIST = 12
-# A step spends at most the time since the guard last stepped, capped at one nominal tick of the 50 Hz stream:
-# a backlog of calls after a stall never buys a larger step (dorobot-review #380, ruling F-r).
+# A step spends at most the time since the last write (or, unreported, the guard's last step), capped at one
+# nominal tick of the 50 Hz stream: a backlog of calls after a stall never buys a larger step (rulings F-r, F-v).
 NOMINAL_TICK_NS = 20_000_000
 # An arm the box held moves at most this fast per joint until a step lands on its target, the last one
 # included: the gate's approach rate (P5 re-review N2). Its target ran ahead meanwhile.
@@ -73,7 +73,11 @@ class SafetyGuard:
         max_delta_rad_per_tick: float = 0.08,
         watchdog_timeout_ms: int = 100,
         workspace_bounds=DEFAULT_WORKSPACE_BOUNDS,
+        *,
+        writes_reported: bool = False,
     ) -> None:
+        """``writes_reported``: the caller reports every write that reached the actuator with ``wrote()``,
+        and the time base of a step is the last of those writes. Otherwise it is the guard's last step."""
         if (
             not isfinite(max_delta_rad_per_tick)
             or max_delta_rad_per_tick <= 0
@@ -90,9 +94,19 @@ class SafetyGuard:
         self._last_command: np.ndarray | None = None
         self._ramp_tick = 4
         self._catching_up = [False] * len(_ARMS)  # per arm: held by the box, not yet back at its target
-        self._last_step_ns: int | None = None  # when the guard last stepped; None before its first step
+        self._writes_reported = writes_reported
+        # The time base of the next step: the last reported write, or the guard's last step. None: one whole tick.
+        self._last_step_ns: int | None = None
         self.safety_state = "FROZEN_LOST"
         self._estopped = False
+
+    def wrote(self, command_25: np.ndarray, now_ns: int) -> None:
+        """A write of ``command_25`` reached the actuator at ``now_ns``: the next step starts from it, then.
+
+        Hold, frozen and ramp writes count too. A write that failed, or did not happen, is not reported."""
+        if self._writes_reported:
+            self._last_command = np.clip(np.asarray(command_25, dtype=np.float32), _JOINT_MIN, _JOINT_MAX)
+            self._last_step_ns = now_ns
 
     def estop(self) -> None:
         self._estopped = True
@@ -149,7 +163,8 @@ class SafetyGuard:
             NOMINAL_TICK_NS if self._last_step_ns is None
             else min(max(now_ns - self._last_step_ns, 0), NOMINAL_TICK_NS)
         )
-        self._last_step_ns = now_ns
+        if not self._writes_reported:
+            self._last_step_ns = now_ns
         # The soft start after a freeze takes four ticks of time, not four calls (ruling F-t).
         self._ramp_tick = min(4, self._ramp_tick + elapsed_ns / NOMINAL_TICK_NS)
         max_step = self._max_delta * self._ramp_tick / 4 * elapsed_ns / NOMINAL_TICK_NS

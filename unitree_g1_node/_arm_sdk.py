@@ -35,6 +35,8 @@ class ArmSdkDex1Controller:
         self._zero_writes = 0
         self._last_written = None
         self._frozen_weight = None
+        # Called with the command after every write of it that returned: hold, frozen and ramp writes too.
+        self.on_written = None
 
     def enable(self, mode, now_ns):
         if self.releasing:
@@ -79,18 +81,21 @@ class ArmSdkDex1Controller:
     def _written(self, weight):
         self._weight = weight
         self._last_written = (self._command.copy(), weight)
+        if self.on_written is not None:
+            self.on_written(self._last_written[0])
 
     def guard_reference(self, measured):
         return self._command if self.holding else measured
 
-    def tick(self, now_ns):
+    def tick(self, now_ns, *, release_ticks=1.0):
+        """``release_ticks``: how far a ramp-out advances in this write, in ticks (at most one)."""
         if self.frozen:
             self._write_frozen()
             return
         if not self.holding:
             return
         if self.releasing:
-            self._tick_release()
+            self._tick_release(release_ticks)
             return
         weight = (
             min(1.0, max(0.01, (now_ns - self._started_ns) / _WEIGHT_RAMP_NS))
@@ -99,8 +104,8 @@ class ArmSdkDex1Controller:
         self._backend.write(self._command, weight)
         self._written(weight)
 
-    def _tick_release(self):
-        self._release_tick = min(_RELEASE_RAMP_TICKS, self._release_tick + 1)
+    def _tick_release(self, ticks):
+        self._release_tick = min(_RELEASE_RAMP_TICKS, self._release_tick + min(1.0, max(0.0, ticks)))
         remaining = _RELEASE_RAMP_TICKS - self._release_tick
         weight = self._release_start_weight * remaining / _RELEASE_RAMP_TICKS
         self._backend.write(self._command, weight, hold_grippers=True)

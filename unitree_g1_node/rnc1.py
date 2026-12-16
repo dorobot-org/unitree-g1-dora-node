@@ -72,8 +72,9 @@ _ACTION_MAX_AGE_NS = 100 * _MS
 _MAX_FUTURE_SKEW_NS = 50 * _MS
 _MODE_TTL_NS = 2000 * _MS
 _FSM_MAX_AGE_NS = 1000 * _MS
-# One 50 Hz tick. The ramp-in clock advances by this on every tick that
-# follows an accepted action, so holds keep the arm_sdk weight constant.
+# One 50 Hz tick. On every tick that follows an accepted action the ramp-in clock
+# advances by the time since the last write, at most this, so holds keep the
+# arm_sdk weight constant; the ramp-out is paced the same way (ruling F-v).
 _RAMP_STEP_NS = 20 * _MS
 _RECENT_IDS = 64
 # Stop and release ids are remembered longer (FIFO), as defence in depth. Eviction
@@ -180,6 +181,8 @@ class Rnc1G1Node:
         on_close: Callable[[], None] | None = None,
     ):
         self._controller = controller
+        if controller is not None:
+            controller.on_written = self._wrote
         self._on_close = on_close
         self._backend = backend_kind
         self._identity = identity
@@ -228,6 +231,8 @@ class Rnc1G1Node:
         # The capture time of the last action that was actually applied.
         self._last_applied_ns: int | None = None
         self._ramp_ns = 0
+        # When the last write reached the backend (hold, frozen and ramp writes included); None before the first.
+        self._last_write_ns: int | None = None
 
         self._device_id: str | None = None
         self._device_seen_ns: int | None = None
@@ -615,7 +620,11 @@ class Rnc1G1Node:
         self._guard = SafetyGuard(
             max_delta_rad_per_tick=self._max_delta_rad,
             watchdog_timeout_ms=_ACTION_MAX_AGE_NS // _MS,
+            writes_reported=True,
         )
+        if self._controller.holding and self._last_write_ns is not None:
+            # A new grant steps from what is held now, a frozen pose included, and from when it was written.
+            self._guard.wrote(self._controller.last_written[0], self._last_write_ns)
         return None
 
     def _grant_blocker(self, now_ns: int) -> str | None:
@@ -742,7 +751,7 @@ class Rnc1G1Node:
             return  # nothing is written in FAULT, not even the last command
         try:
             if self._mode == "releasing":
-                self._controller.tick(self._ramp_ns)
+                self._controller.tick(self._ramp_ns, release_ticks=self._write_budget_ns(now_ns) / _RAMP_STEP_NS)
                 self._finish_handback_if_released()
             elif telemetry is None:
                 # Unlatched dropouts hold the last write (a freeze holds its target)
@@ -783,7 +792,7 @@ class Rnc1G1Node:
             np.abs(result.command_25[12:] - bounded) > 1e-6
         ):
             self._clamp_ticks += 1  # the arms or grippers were step-limited
-        self._ramp_ns += _RAMP_STEP_NS
+        self._ramp_ns += self._write_budget_ns(now_ns)
         if self._controller.frozen:
             # The first applied action after a freeze continues from the frozen weight.
             self._controller.resume(result.command_25, self._ramp_ns)
@@ -792,6 +801,18 @@ class Rnc1G1Node:
         else:
             self._controller.apply(result.command_25, self._ramp_ns)
         self._last_applied_ns = action.capture_ns
+
+    def _wrote(self, command) -> None:
+        """The controller's write of ``command`` returned: the time base of the guard and the ramps (ruling F-v)."""
+        self._last_write_ns = self._now_ns
+        if self._guard is not None:
+            self._guard.wrote(command, self._now_ns)
+
+    def _write_budget_ns(self, now_ns: int) -> int:
+        """The time the next write may spend: since the last write, capped at one tick (a whole tick before any)."""
+        if self._last_write_ns is None:
+            return _RAMP_STEP_NS
+        return min(max(now_ns - self._last_write_ns, 0), _RAMP_STEP_NS)
 
     def _workspace_refused(self, reason: str, now_ns: int) -> None:
         """Count a step that the workspace box held back, and log it at most once a second."""
