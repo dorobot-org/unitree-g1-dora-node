@@ -1,6 +1,7 @@
 """The read-only DDS self-check, run only against the fake SDK."""
 
 import json
+import socket
 
 import pytest
 
@@ -17,6 +18,7 @@ STREAM_KEYS = {"rate_hz", "max_age_ms", "valid", "first_sample_ms"}
 
 @pytest.fixture
 def sdk(monkeypatch):
+    monkeypatch.setattr(socket, "if_nameindex", lambda: [(1, "lo"), (2, "fake0")])
     return fake_unitree_sdk2py.install(monkeypatch)
 
 
@@ -163,6 +165,26 @@ def test_doctor_fails_on_stale_stream_fsm_or_device(sdk, capsys, arp, case):
     else:
         assert report["dex1_left"]["valid"] is False
     assert_read_only(sdk)
+
+
+@pytest.mark.parametrize(
+    "iface, fault",
+    [
+        ("", "network_interface_unset"),
+        (" \t", "network_interface_unset"),
+        ("fake1", "network_interface_unknown:fake1"),
+        (" fake0", "network_interface_unknown: fake0"),
+    ],
+)
+def test_doctor_refuses_an_unnamed_interface_before_dds(sdk, capsys, arp, iface, fault):
+    """As the driver does: with an empty name DDS would choose an interface itself."""
+    with pytest.raises(SystemExit) as refused:
+        doctor.main(["--iface", iface, "--seconds", "0.01", "--json", "--arp-path", str(arp)])
+    out, err = capsys.readouterr()
+    assert refused.value.code == 2 and out == ""
+    assert err.splitlines()[-1].endswith(f"error: argument --iface: {fault}")
+    assert sdk.factory_init == []
+    assert sdk.publishers == [] and sdk.subscribers == [] and sdk.rpc_clients == []
 
 
 def test_doctor_body_ip_defaults_to_the_env(sdk, capsys, arp, monkeypatch):

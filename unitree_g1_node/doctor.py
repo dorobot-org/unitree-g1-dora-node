@@ -12,6 +12,8 @@ What it does:
 - reads the FSM id once through ``FsmReader``, whose only requests are GetFsmId RPCs;
 - reads the device identity from the ARP table, as the driver reports it.
 
+It refuses an ``--iface`` that does not name an interface of this host, as the driver
+does: with an empty name DDS would choose one itself.
 It creates no publisher on any command topic and reads the FSM only through
 GetFsmId RPC requests. ``ok`` needs, for all three streams, valid samples, at
 least two of them, and no age above 100 ms (the age the driver accepts) after
@@ -32,6 +34,7 @@ from typing import Callable
 
 from ._identity import device_identity
 from .g1_23dof_dex1 import BODY_MOTOR_INDICES
+from .rnc1 import _interface_fault
 
 _STREAMS = (
     ("lowstate", "rt/lowstate"),
@@ -184,7 +187,10 @@ def _print_text(report: dict) -> None:
 def main(
     argv=None, *, clock: Callable[[], int] = time.monotonic_ns, sleep: Callable[[float], None] = time.sleep,
 ) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if fault := _interface_fault(args.iface):
+        parser.error(f"argument --iface: {fault}")
     report = run(args, clock=clock, sleep=sleep)
     if args.json:
         print(json.dumps(report))
