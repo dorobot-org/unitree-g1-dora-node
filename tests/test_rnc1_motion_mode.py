@@ -257,47 +257,72 @@ def test_an_idle_overlay_ignores_the_motion_mode(rig, history):
 
 
 @pytest.mark.parametrize("state", ACTIVE)
-def test_coming_back_never_resumes_and_recovers_only_by_the_operator(rig, state):
+def test_coming_back_never_resumes_and_no_stop_recovers(rig, state):
+    """Ruling F-a: once the robot has left the allowed mode with the overlay in use, only a restart helps."""
     ACTIVE[state](rig)
     rig.motion_mode_read(DAMP)
     rig.tick(60)
-    writes = rig.sent_writes
+    writes, epoch = rig.sent_writes, rig.status["epoch"]
     assert rig.status["recover_token"] is None
     rig.feedback = True  # the dropout ended meanwhile
-    rig.tick(60)
-    assert rig.status["recoverable"] is False  # feedback alone is not enough
-
-    rig.motion_mode(STAND)
-    assert rig.tick_until_recoverable() <= POLL_TICKS
-    rig.follow("g-1", 60)
+    rig.motion_mode(STAND)  # and the robot is back in an allowed mode
+    rig.tick(200)
     assert (rig.status["state"], rig.status["fault"]) == ("FAULT", LEFT)
-    rig.estop("e-plain")  # a stop without the token only latches
+    assert (rig.status["recoverable"], rig.status["recover_token"]) == (False, None)
+    assert not [s for s in rig.statuses() if s["recover_token"] is not None]
+    rig.follow("g-1", 60)
+    latched = rig.status["latch_id"] is not None
+    rig.estop("e-plain")  # a stop only latches
+    status = rig.estop("e-guess", recover="any-token")
+    assert (status["state"], status["fault"], status["freeze"]) == ("FAULT", LEFT, "unconfirmed")
+    rig.release("r-1")  # never in FAULT
     rig.send("mode", request(rig, "arm_sdk", id="g-8"))
     assert rig.status["mode_reject"] == {"id": "g-8", "reason": "estopped"}
-    assert rig.status["fault"] == LEFT and rig.sent_writes == writes
+    rig.tick(100)
+    assert rig.status["fault"] == LEFT and rig.status["recoverable"] is False
+    assert rig.status["epoch"] == epoch + (0 if latched else 1)  # a latch; renaming it bumps nothing
+    assert rig.sent_writes == writes
 
-    rig.measured[16] = 0.3  # the arm hangs somewhere else now
-    rig.tick()
-    weight = 0.0 if state == "granted" else rig.last_arm()[0]
-    status = rig.estop("e-ok", recover=rig.status["recover_token"])
-    assert (status["state"], status["fault"], status["freeze"]) == ("ESTOPPED", None, "confirmed")
-    assert rig.sent_writes == writes + 3  # one message on each of the three topics
-    frozen_weight, joints = rig.last_arm()
-    assert frozen_weight == pytest.approx(weight)
-    if weight:
-        np.testing.assert_allclose(joints, rig.measured[12:23], atol=1e-6)
-    assert rig.release("r-ok")["state"] == "HOLDING"
-    rig.grant("g-2")
-    rig.follow("g-2", 3)
-    assert rig.status["state"] == "RUNNING"
+
+def _telemetry_fault(rig):
+    """The overlay in use, then feedback lost for good: a FAULT that a stop may recover."""
+    _following(rig)
+    rig.feedback = False
+    rig.tick(90)
+    assert (rig.status["fault"], rig.status["recoverable"]) == ("telemetry_lost", False)
+
+
+def test_damped_and_back_during_a_telemetry_loss_is_never_recovered_by_a_stop(rig, caplog):
+    """Ruling F-a, the order of the operator review's I-2: telemetry lost, the robot damped with the remote and
+    put back into an allowed mode, telemetry back. The driver keeps watching the mode during the FAULT."""
+    _telemetry_fault(rig)
+    writes, epoch = rig.sent_writes, rig.status["epoch"]
+    with caplog.at_level(logging.ERROR, logger="unitree_g1_node.rnc1"):
+        rig.motion_mode(DAMP)
+        rig.tick(POLL_TICKS)
+    assert (rig.status["fault"], rig.status["recoverable"]) == (LEFT, False)
+    (text,) = [r.getMessage() for r in caplog.records if "motion mode" in r.getMessage()]
+    assert text == (
+        f"the robot left the allowed motion mode (FSM id {DAMP}) during the fault telemetry_lost; "
+        "no stop recovers it any more, only a restart of the dataflow"
+    )
+    rig.motion_mode(STAND)
+    rig.tick(POLL_TICKS)
+    rig.feedback = True
+    rig.tick(200)
+    status = rig.status
+    assert (status["state"], status["fault"], status["freeze"]) == ("FAULT", LEFT, "unconfirmed")
+    assert (status["recoverable"], status["recover_token"]) == (False, None)
+    assert status["epoch"] == epoch  # still the same FAULT
+    assert rig.estop("e-1", recover="any-token")["fault"] == LEFT
+    rig.tick(50)
+    assert rig.status["recover_token"] is None and rig.sent_writes == writes
 
 
 @pytest.mark.parametrize("reading", [DAMP, NO_ID, "stale"])
 def test_reconfirm_is_refused_unless_the_mode_is_allowed_now(rig, caplog, reading):
-    _latched(rig)
-    rig.motion_mode_read(DAMP)
-    rig.tick()
-    rig.motion_mode(STAND)
+    _telemetry_fault(rig)
+    rig.feedback = True
     rig.tick_until_recoverable()
     token, writes, epoch = rig.status["recover_token"], rig.sent_writes, rig.status["epoch"]
     # The token is still on display, but no tick has run since the reading changed.
@@ -308,13 +333,22 @@ def test_reconfirm_is_refused_unless_the_mode_is_allowed_now(rig, caplog, readin
         rig.motion_mode_read(reading)
     with caplog.at_level(logging.WARNING, logger="unitree_g1_node.rnc1"):
         status = rig.estop("e-2", recover=token)
-    assert (status["state"], status["fault"], status["freeze"]) == ("FAULT", LEFT, "unconfirmed")
-    assert status["recover_token"] is None and status["epoch"] == epoch
-    assert "re-confirmation" in caplog.text and "staying in FAULT" in caplog.text
+    fault = LEFT if reading == DAMP else "telemetry_lost"
+    assert (status["state"], status["fault"], status["freeze"]) == ("FAULT", fault, "unconfirmed")
+    assert status["recover_token"] is None and status["epoch"] == epoch + 1  # the latch
+    if reading == DAMP:
+        assert "only a restart of the dataflow" in caplog.text
+    else:
+        assert "re-confirmation" in caplog.text and "staying in FAULT" in caplog.text
     rig.tick(30)
     assert rig.sent_writes == writes
 
     rig.motion_mode_read(STAND)
+    if reading == DAMP:  # left the allowed mode: never again
+        rig.tick(100)
+        assert rig.status["recover_token"] is None and rig.status["fault"] == LEFT
+        assert rig.sent_writes == writes
+        return
     rig.tick_until_recoverable()
     assert rig.status["recover_token"] != token
     assert rig.estop("e-3", recover=rig.status["recover_token"])["state"] == "ESTOPPED"
@@ -323,10 +357,8 @@ def test_reconfirm_is_refused_unless_the_mode_is_allowed_now(rig, caplog, readin
 
 @pytest.mark.parametrize("reading", [DAMP, NO_ID, "stale"])
 def test_the_recovery_prompt_goes_away_with_the_allowed_mode(rig, reading):
-    _following(rig)
-    rig.motion_mode_read(DAMP)
-    rig.tick()
-    rig.motion_mode(STAND)
+    _telemetry_fault(rig)
+    rig.feedback = True
     rig.tick_until_recoverable()
     first = rig.status["recover_token"]
     if reading == "stale":
@@ -339,11 +371,15 @@ def test_the_recovery_prompt_goes_away_with_the_allowed_mode(rig, reading):
     rig.polling = True
     rig.motion_mode_read(STAND)
     rig.tick()
-    assert rig.status["recoverable"] is True and rig.status["recover_token"] != first
+    if reading == DAMP:  # it left the allowed mode with the overlay in use: no prompt ever again
+        assert (rig.status["recoverable"], rig.status["fault"]) == (False, LEFT)
+    else:
+        assert rig.status["recoverable"] is True and rig.status["recover_token"] != first
 
 
 @pytest.mark.parametrize("cause", ["telemetry_lost", "write_failed", "idle_telemetry_lost"])
 def test_every_hardware_fault_needs_an_allowed_mode_to_recover(rig, cause):
+    """The mode may be forbidden for a while; with the overlay in use that ends recovery (F-a), idle it doesn't."""
     if cause == "write_failed":
         _following(rig)
         rig.sdk.write_results[ARM] = False
@@ -357,14 +393,18 @@ def test_every_hardware_fault_needs_an_allowed_mode_to_recover(rig, cause):
     rig.motion_mode_read(DAMP)
     rig.feedback = True
     rig.tick(60)
-    fault = cause.removeprefix("idle_")
-    assert (rig.status["fault"], rig.status["recoverable"]) == (fault, False)  # the first reason stays
+    idle = cause.startswith("idle")
+    fault = cause.removeprefix("idle_") if idle else LEFT
+    assert (rig.status["fault"], rig.status["recoverable"]) == (fault, False)
     writes = rig.sent_writes
     rig.motion_mode_read(STAND)
     rig.tick()
     status = rig.estop("e-1", recover=rig.status["recover_token"])
-    assert (status["state"], status["fault"]) == ("ESTOPPED", None)
-    assert rig.sent_writes == writes + (0 if cause.startswith("idle") else 3)
+    if idle:  # the arm was the robot's own: the first reason stays and a stop recovers
+        assert (status["state"], status["fault"]) == ("ESTOPPED", None)
+    else:
+        assert (status["state"], status["fault"], status["recoverable"]) == ("FAULT", LEFT, False)
+    assert rig.sent_writes == writes
 
 
 # -- the mode cannot be read ------------------------------------------------------------

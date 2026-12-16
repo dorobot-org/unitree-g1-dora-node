@@ -21,12 +21,17 @@ allowlist while the arm overlay is in use: following, holding, frozen after a st
 or ramping out. When the robot leaves it, for example because the spotter damps it
 with the remote, the driver enters FAULT ``fsm_left_allowlist:<id>`` and writes
 nothing more. It only stops sending: it does not take the weight back to 0, so the
-robot may go on executing the last message. Recovery from any hardware fault also
-needs an allowed id read at most 1 s ago, because the re-confirming freeze is a
-write. The id is read every 0.5 s, so the reaction takes up to about 0.5 s plus the
-duration of the RPC, and a mode that was left and re-entered between two readings is
-not noticed. An id that cannot be read is logged but is no FAULT: one failed RPC
-must not end the commands.
+robot may go on executing the last message. The mode is watched during another FAULT
+as well (the overlay was in use before it): a robot damped while the cable was out
+turns that FAULT into ``fsm_left_allowlist:<id>``. That fault is never recoverable by
+a stop, also once the robot is back in an allowed mode: no ``recover_token`` is ever
+offered, and only a restart of the dataflow ends it (ruling F-a), because a
+re-confirming freeze would write to a robot that somebody has just damped. Recovery
+from any other hardware fault needs an allowed id read at most 1 s ago, because the
+re-confirming freeze is a write. The id is read every 0.5 s, so the reaction takes up
+to about 0.5 s plus the duration of the RPC, and a mode that was left and re-entered
+between two readings, or while the id could not be read, is not noticed. An id that
+cannot be read is logged but is no FAULT: one failed RPC must not end the commands.
 
 While following, a step that would take a wrist out of the workspace box (or further out) holds that arm
 where it is; the other arm still moves (``SafetyGuard``). Each such step is counted in
@@ -234,6 +239,8 @@ class Rnc1G1Node:
         self._next_telemetry_error_ns: int | None = None
         self._next_fsm_error_ns: int | None = None
         self._fsm_unreadable = False  # already logged for the current episode
+        # The robot left the allowed motion mode with the overlay in use: FAULT until a restart (ruling F-a).
+        self._left_allowed_mode = False
         self._last_status_key: str | None = None
         self._next_status_ns: int | None = None
 
@@ -423,6 +430,8 @@ class Rnc1G1Node:
             logger.info("estop %s was seen before; keeping latch id %s", estop_id, self._estop_id)
         self._interrupt_handback("interrupted:estop")
         if self._fault is not None:
+            # A reading since the last tick may show that the robot left the allowed mode: that ends recovery.
+            self._watch_motion_mode(self._now_ns)
             # In FAULT a stop only latches, unless it re-confirms with the current token.
             recover = None if message is None else message.get("recover")
             if fresh_id and self._recover_token is not None and recover == self._recover_token:
@@ -641,12 +650,13 @@ class Rnc1G1Node:
         return None
 
     def _watch_motion_mode(self, now_ns: int) -> None:
-        """FAULT when the robot has left the allowed motion mode while the overlay is in use.
+        """FAULT for good when the robot has left the allowed motion mode while the overlay is in use.
 
-        With an idle overlay the arm is the robot's own, and in FAULT nothing is written
-        anyway. An unreadable mode changes nothing; it is logged once per episode.
+        Also during another FAULT (ruling F-a): nothing is written then, but the overlay was in use, and a
+        recovery would write again. With an idle overlay the arm is the robot's own. An unreadable mode
+        changes nothing; it is logged once per episode.
         """
-        if self._backend != "hardware" or self._fault is not None or self._overlay_idle():
+        if self._backend != "hardware" or self._left_allowed_mode or self._overlay_idle():
             return
         fsm_id = self._fresh_fsm_id(now_ns)
         if fsm_id is None:
@@ -655,10 +665,20 @@ class Rnc1G1Node:
             self._fsm_unreadable = True
             return
         self._fsm_unreadable = False
-        if fsm_id not in self._fsm_allowlist:
+        if fsm_id in self._fsm_allowlist:
+            return
+        reason = f"fsm_left_allowlist:{fsm_id}"
+        self._left_allowed_mode = True
+        if self._fault is None:
             logger.error(
                 "the robot left the allowed motion mode (FSM id %d); no longer commanding the arm", fsm_id)
-            self._enter_fault(f"fsm_left_allowlist:{fsm_id}")
+        else:
+            logger.error(
+                "the robot left the allowed motion mode (FSM id %d) during the fault %s; no stop recovers it "
+                "any more, only a restart of the dataflow", fsm_id, self._fault)
+            if self._fault_recoverable:
+                self._fault = reason  # the reason the operator must see; same FAULT, so the same epoch
+        self._enter_fault(reason, recoverable=False)
 
     def _hand_back(self, request_id: str) -> None:
         self._bump_epoch()
