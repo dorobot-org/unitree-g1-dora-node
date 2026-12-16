@@ -90,3 +90,39 @@ def test_the_ordinary_step_limit_is_bounded_by_real_time(rhythm):
     assert max(rates) <= SLEW_RATE + EPS, rates
     if rhythm == "normal":
         assert min(rates) == pytest.approx(SLEW_RATE, rel=1e-3)
+
+
+def _after_a_freeze(spacing_ms):
+    """Motion of the left elbow in the first 20 and 80 ms after a FROZEN_LOST, toward a far target in
+    action+tick pairs ``spacing_ms`` apart."""
+    rig = Rig()
+    rig.arm.pose[:] = arm_pose(0.7, 0.0, 0.3)
+    rig.grant("g-1")
+    rig.follow("g-1", 40, target=rig.arm.pose.copy())
+    start = rig.writes[-1][0].copy()
+    rig.follow("g-1", 1, target=np.full(25, np.nan, dtype=np.float32))  # a non-finite target freezes the guard
+    assert rig.node._guard.safety_state == "FROZEN_LOST"
+    frozen_ns = rig.clock()
+    target = start.copy()
+    target[16] -= 0.6
+    moved = {}
+    for i in range(1, 80 // spacing_ms + 1):
+        now_ns, value = _pair(rig, target, spacing_ms, rig.clock())
+        for window_ms in (20, 80):
+            if now_ns - frozen_ns <= window_ms * MS:
+                moved[window_ms] = abs(float(value[16 - 13]) - float(start[16]))
+    return moved
+
+
+@pytest.mark.parametrize("spacing_ms", [5, 1])
+def test_the_soft_start_after_a_freeze_ramps_by_real_time(spacing_ms):
+    """The 4-step soft start takes 80 ms however close the calls come (ruling F-t).
+
+    At 20 ms the arm moves 0.020 rad in the first 20 ms and 0.200 rad in 80 ms (0.02 + 0.04 + 0.06 + 0.08). Denser
+    calls may only be one tick ahead of that: the first step after the freeze is credited with the frozen tick.
+    Before: 0.065 / 0.305 rad at 5 ms and 0.093 / 0.333 rad at 1 ms, the ramp used up by the call count."""
+    assert _after_a_freeze(20) == pytest.approx({20: 0.020, 80: 0.200}, abs=1e-5)
+    one_tick_later = {20: 0.020 + 0.040, 80: 0.200 + 0.080}
+    moved = _after_a_freeze(spacing_ms)
+    for window_ms, bound in one_tick_later.items():
+        assert moved[window_ms] <= bound + 1e-5, moved

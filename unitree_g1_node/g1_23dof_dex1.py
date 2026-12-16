@@ -145,12 +145,13 @@ class SafetyGuard:
                 return self._result("CLAMPED", "workspace")
 
         bounded = np.clip(target, _JOINT_MIN, _JOINT_MAX)
-        self._ramp_tick = min(4, self._ramp_tick + 1)
         elapsed_ns = (
             NOMINAL_TICK_NS if self._last_step_ns is None
             else min(max(now_ns - self._last_step_ns, 0), NOMINAL_TICK_NS)
         )
         self._last_step_ns = now_ns
+        # The soft start after a freeze takes four ticks of time, not four calls (ruling F-t).
+        self._ramp_tick = min(4, self._ramp_tick + elapsed_ns / NOMINAL_TICK_NS)
         max_step = self._max_delta * self._ramp_tick / 4 * elapsed_ns / NOMINAL_TICK_NS
         catch_up_step = CATCH_UP_RAD_PER_S * elapsed_ns / 1e9
         delta = bounded - self._last_command
