@@ -7,7 +7,8 @@ no locomotion client is imported or constructed.
 
 ``FsmPoller`` calls the reader every 0.5 s on a daemon thread and caches the
 result with the time the request started. The driver reads only that cached
-sample (when it checks a grant) and never blocks its event loop on the RPC.
+sample (for a grant, for a recovery, and on every tick while the arm overlay is
+in use) and never blocks its event loop on the RPC.
 ``unitree_sdk2py`` is imported only when a reader is constructed.
 """
 

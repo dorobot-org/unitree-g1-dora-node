@@ -16,6 +16,16 @@ device change is a FAULT: nothing more is written. The driver never leaves FAULT
 on its own; an operator stop carrying the current ``recover_token`` re-confirms
 a fresh freeze, after which the normal ``release`` applies.
 
+On the hardware backend the robot's motion mode (the FSM id) must stay in the
+allowlist while the arm overlay is in use: following, holding, frozen after a stop
+or ramping out. When the robot leaves it, for example because the spotter damps it
+with the remote, the driver enters FAULT ``fsm_left_allowlist:<id>`` and writes
+nothing more. Recovery from any hardware fault also needs an allowed id read at most
+1 s ago, because the re-confirming freeze is a write. The id is read every 0.5 s, so
+the reaction takes up to about 0.5 s plus the duration of the RPC, and a mode that
+was left and re-entered between two readings is not noticed. An id that cannot be
+read is logged but is no FAULT: one failed RPC must not let go of the arm.
+
 Every latch, and every change of its ``estop_id`` while latched, gets a new
 driver-minted ``latch_id``, reported in ``robot_status``. A release must name
 both the current ``estop_id`` and the current ``latch_id``, so a release sent
@@ -212,6 +222,8 @@ class Rnc1G1Node:
         self._last_fresh_ns = self._now_ns  # the dropout grace counts from construction
         self._fresh_since_ns: int | None = None
         self._next_telemetry_error_ns: int | None = None
+        self._next_fsm_error_ns: int | None = None
+        self._fsm_unreadable = False  # already logged for the current episode
         self._last_status_key: str | None = None
         self._next_status_ns: int | None = None
 
@@ -316,6 +328,7 @@ class Rnc1G1Node:
     def tick(self, now_ns: int, send_output) -> None:
         self._now_ns = now_ns
         self._read_identity(now_ns)
+        self._watch_motion_mode(now_ns)  # before anything is written in this tick
         telemetry = self._read_telemetry()
         self._track_telemetry(now_ns, telemetry)
         self._actuate(now_ns, telemetry)
@@ -415,6 +428,9 @@ class Rnc1G1Node:
 
     def _freeze_measured(self) -> None:
         """Freeze at the pose measured now; FAULT if the first frozen write does not return."""
+        self._watch_motion_mode(self._now_ns)
+        if self._fault is not None:
+            return  # the robot left the allowed motion mode since the last tick: no freeze either
         telemetry = self._read_telemetry()
         if self._controller is None or telemetry is None:
             self._enter_fault("freeze_unconfirmed")
@@ -435,6 +451,10 @@ class Rnc1G1Node:
         telemetry = self._read_telemetry()
         if telemetry is None:
             logger.warning("re-confirmation without fresh telemetry; staying in FAULT")
+            return
+        blocker = self._fsm_blocker(self._now_ns)
+        if blocker is not None:
+            logger.warning("re-confirmation refused (%s); staying in FAULT", blocker)
             return
         if self._overlay_idle():
             # Nothing is commanded: the operator's stop re-latches without a write.
@@ -582,16 +602,48 @@ class Rnc1G1Node:
             return "device_unidentified"
         if self._read_telemetry() is None:
             return "telemetry_unavailable"
+        return self._fsm_blocker(now_ns)
+
+    # -- motion mode (hardware backend only) ------------------------------------
+
+    def _fresh_fsm_id(self, now_ns: int) -> int | None:
+        """The id of the poller's latest sample, or None when it is missing, stale or has no id."""
+        sample = self._read_fsm()
+        if sample is None or now_ns - sample.ts_ns > _FSM_MAX_AGE_NS:
+            return None
+        return sample.fsm_id
+
+    def _fsm_blocker(self, now_ns: int) -> str | None:
+        """Why the motion mode forbids a grant or a recovery, or None."""
         if self._backend != "hardware":
             return None
         if not self._fsm_allowlist:
             return "fsm_allowlist_empty"
-        sample = self._read_fsm()
-        if sample is None or sample.fsm_id is None or now_ns - sample.ts_ns > _FSM_MAX_AGE_NS:
+        fsm_id = self._fresh_fsm_id(now_ns)
+        if fsm_id is None:
             return "fsm_unavailable"
-        if sample.fsm_id not in self._fsm_allowlist:
-            return f"fsm_not_allowed:{sample.fsm_id}"
+        if fsm_id not in self._fsm_allowlist:
+            return f"fsm_not_allowed:{fsm_id}"
         return None
+
+    def _watch_motion_mode(self, now_ns: int) -> None:
+        """FAULT when the robot has left the allowed motion mode while the overlay is in use.
+
+        With an idle overlay the arm is the robot's own, and in FAULT nothing is written
+        anyway. An unreadable mode changes nothing; it is logged once per episode.
+        """
+        if self._backend != "hardware" or self._fault is not None or self._overlay_idle():
+            return
+        fsm_id = self._fresh_fsm_id(now_ns)
+        if fsm_id is None:
+            if not self._fsm_unreadable:
+                logger.warning("the robot's motion mode cannot be read; the arm overlay stays as it is")
+            self._fsm_unreadable = True
+            return
+        self._fsm_unreadable = False
+        if fsm_id not in self._fsm_allowlist:
+            logger.error("the robot left the allowed motion mode (FSM id %d); letting go of the arm", fsm_id)
+            self._enter_fault(f"fsm_left_allowlist:{fsm_id}")
 
     def _hand_back(self, request_id: str) -> None:
         self._bump_epoch()
@@ -704,7 +756,10 @@ class Rnc1G1Node:
         self._last_applied_ns = action.capture_ns
 
     def _track_telemetry(self, now_ns: int, telemetry) -> None:
-        """The dropout grace, and the fresh-telemetry window that makes a FAULT recoverable."""
+        """The dropout grace, and the fresh-telemetry window that makes a FAULT recoverable.
+
+        On the hardware backend a recoverable FAULT also needs an allowed motion mode.
+        """
         if telemetry is None:
             self._end_recovery_window()
             if self._estopped and self._freeze == "confirmed":
@@ -719,6 +774,7 @@ class Rnc1G1Node:
         recoverable = (
             self._fault is not None and self._fault_recoverable and self._controller is not None
             and now_ns - self._fresh_since_ns >= _RECOVER_FRESH_NS
+            and self._fsm_blocker(now_ns) is None
         )
         if not recoverable:
             self._recover_token = None
@@ -765,7 +821,10 @@ class Rnc1G1Node:
         try:
             return self._fsm_sample()
         except Exception:  # noqa: BLE001
-            logger.exception("FSM read failed")
+            # Read on every tick while the overlay is in use: rate-limited like the telemetry.
+            if self._next_fsm_error_ns is None or self._now_ns >= self._next_fsm_error_ns:
+                self._next_fsm_error_ns = self._now_ns + _ERROR_LOG_INTERVAL_NS
+                logger.exception("FSM read failed (repeats are logged every 5 s)")
             return None
 
     def _publish_telemetry(self, send_output, telemetry) -> None:
