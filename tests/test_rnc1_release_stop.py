@@ -1071,6 +1071,30 @@ def test_stop_law_on_writes(case, schedule):
     assert rig.status["state"] == "RUNNING" and rig.status["freeze"] is None
 
 
+@pytest.mark.parametrize(("schedule", "moving_writes"), [("normal", 5), ("s44", 4)])
+def test_five_joints_decelerate_together_with_one_shared_scale(schedule, moving_writes):
+    """dorobot-review #406: all five left-arm targets lead (each joint chases a target 1 rad ahead at the step
+    limit, ±4 rad/s), so after the release every joint moves under the law, not only one. One scale s for the arm
+    keeps v0's direction: per moving write, each joint's displacement over its own latch velocity is the same time
+    for all five (within 1e-8 s)."""
+    rig = drive(on_rig(), [4, -4, 4, -4, 4], ticks=2, lag=range(5))
+    latch = run_schedule(rig, SCHEDULES[schedule])
+    v0, moving = check_writes(rig, latch)  # G1–G4 and the stop record, on the writes
+    np.testing.assert_allclose(v0, [4, -4, 4, -4, 4], rtol=1e-5)
+    assert arms(rig)[0]["stop"]["end"] == "rest"
+    post = rig.arm.log[rig.latched_at - 1:]
+    total = post[-1].pose[LEFT] - post[0].pose[LEFT]
+    assert np.all(np.abs(total) > EPS), f"every joint moves after the latch: {total}"
+    assert len(moving) == moving_writes
+    for before, after in itertools.pairwise(post):
+        step = after.pose[LEFT] - before.pose[LEFT]
+        if np.abs(step).max() <= EPS:
+            continue
+        times = step / v0  # seconds at each joint's own latch velocity
+        assert np.all(times > 0), f"every joint moves along its v0 in each moving write: {times}"
+        assert times.max() - times.min() < 1e-8, f"one shared scale: {times}"
+
+
 def test_last_move_can_be_decided_before_held():
     rig, _ = _case_target_reverses()
     latch = run_schedule(rig, SCHEDULES["normal"])
