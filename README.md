@@ -48,7 +48,7 @@ python examples/client_only.py
 | `ROBOT_ID` | *(required)* | Instance ID used for `target` routing per SPEC-V1 §6.1. |
 | `HEARTBEAT_TIMEOUT_MS` | `500` | Deadman watchdog timeout in milliseconds (`0` disables). |
 | `DDS_DOMAIN_ID` | `0` | CycloneDDS domain ID for real G1 hardware. |
-| `DDS_NETWORK_INTERFACE` | `""` | Optional NIC name (e.g. `eno1`); empty = auto. |
+| `DDS_NETWORK_INTERFACE` | `""` | Optional NIC name (e.g. `eno1`); empty = auto. With `UNITREE_G1_RNC1=1` and `UNITREE_G1_BACKEND=hardware` it must name an existing NIC, otherwise the driver opens no DDS and reports FAULT. |
 | `STATE_DOWNSAMPLE_HZ` | `50` | Max publish rate for `robot.state` (`lowstate`) stream. |
 | `FSM_POLL_HZ` | `5` | Poll rate for `robot.state.fsm` stream. |
 | `UNITREE_G1_MUJOCO_SIM` | `0` | Set `1` to enable the in-process 29-DOF `MujocoG1Sim` backend. |
@@ -86,7 +86,15 @@ Both teleop verbs advertise the `full_actuation` safety tier.
 Stale actions and missing telemetry freeze the guarded targets. A continuous
 telemetry dropout escalates to Damp after 1.5 seconds while teleop owns the
 stream. The wrist workspace is pelvis-relative and spans X −0.09 to 0.34 m,
-Y −0.40 to 0.40 m, and Z 0 to 0.45 m.
+Y −0.40 to 0.40 m, and Z −0.03 to 0.45 m (no arm pose reaches below about
+−7 mm). Each wrist is judged on its own, against the box grown to contain where
+its command is now: a wrist outside may stay or move inward, never further out,
+and one wrist never holds back the other arm's step. An arm the box held then
+catches up with its target at 0.3 rad/s per joint, the gate's approach rate,
+before it follows at the slew limit again. Both limits are rates: a step spends
+the time since the last write to the arm (hold writes included), capped at one
+20 ms tick, so commands bunched up after a stall never move an arm faster. In
+RNC/1 mode the overlay's ramp-in and hand-back ramp-out are paced the same way.
 
 `vendor.unitree.g1.teleop.disable` holds the last guarded pose in simulation.
 On hardware it holds the grippers and releases the arm overlay over about

@@ -8,6 +8,15 @@ inputs:
   - cmd_request
   - action_joint
   - xr_gesture
+  # RNC/1 mode (UNITREE_G1_RNC1=1) port group: tick, action_joint, estop,
+  # release, mode, revoke, claim in; robot_status, joint_state, imu_state out.
+  # cmd_request and xr_gesture are ignored in that mode.
+  - tick
+  - estop
+  - release
+  - mode
+  - revoke
+  - claim
 outputs:
   - cmd_response
   - capabilities
@@ -16,6 +25,7 @@ outputs:
   - joint_state
   - imu_state
   - tracking_status
+  - robot_status
 config:
   heartbeat_timeout_ms: 500
   dds_domain_id: 0

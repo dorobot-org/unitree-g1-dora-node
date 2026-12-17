@@ -38,10 +38,23 @@ JOINT_NAMES_25: tuple[str, ...] = tuple(joint[0] for joint in _JOINTS)
 # The vendor DDS slots preserve gaps for the six absent waist/wrist motors.
 BODY_MOTOR_INDICES = (*range(13), *range(15, 20), *range(22, 27))
 _JOINT_MIN, _JOINT_MAX = np.array([joint[1:] for joint in _JOINTS], dtype=np.float32).T
+# Public per-joint limits of the 25-value stream (read-only use outside this module).
+JOINT_MIN_25, JOINT_MAX_25 = _JOINT_MIN, _JOINT_MAX
 
-# Pelvis-relative wrist envelope in meters. Limit rearward and overhead reach
-# and keep wrists above the hip plane while allowing the neutral standing pose.
-DEFAULT_WORKSPACE_BOUNDS = ((-0.09, 0.34), (-0.40, 0.40), (0.0, 0.45))
+# Pelvis-relative wrist envelope in meters. Limit rearward and overhead reach.
+# The floor lies 3 cm below the hip plane: no arm pose puts a wrist lower than
+# about -7 mm, and a robot standing with its arms hanging has its wrists about
+# 5 mm below the hip plane (P5 final review C1).
+DEFAULT_WORKSPACE_BOUNDS = ((-0.09, 0.34), (-0.40, 0.40), (-0.03, 0.45))
+# Per arm: (name, its five joints in the 25-value stream). The waist is index 12.
+_ARMS = (("left", slice(13, 18)), ("right", slice(18, 23)))
+_WAIST = 12
+# A step spends at most the time since the last write (or, unreported, the guard's last step), capped at one
+# nominal tick of the 50 Hz stream: a backlog of calls after a stall never buys a larger step (rulings F-r, F-v).
+NOMINAL_TICK_NS = 20_000_000
+# An arm the box held moves at most this fast per joint until a step lands on its target, the last one
+# included: the gate's approach rate (P5 re-review N2). Its target ran ahead meanwhile.
+CATCH_UP_RAD_PER_S = 0.3
 
 
 @dataclass(frozen=True)
@@ -60,7 +73,11 @@ class SafetyGuard:
         max_delta_rad_per_tick: float = 0.08,
         watchdog_timeout_ms: int = 100,
         workspace_bounds=DEFAULT_WORKSPACE_BOUNDS,
+        *,
+        writes_reported: bool = False,
     ) -> None:
+        """``writes_reported``: the caller reports every write that reached the actuator with ``wrote()``,
+        and the time base of a step is the last of those writes. Otherwise it is the guard's last step."""
         if (
             not isfinite(max_delta_rad_per_tick)
             or max_delta_rad_per_tick <= 0
@@ -76,8 +93,20 @@ class SafetyGuard:
         self._timeout_ns = int(watchdog_timeout_ms * 1_000_000)
         self._last_command: np.ndarray | None = None
         self._ramp_tick = 4
+        self._catching_up = [False] * len(_ARMS)  # per arm: held by the box, not yet back at its target
+        self._writes_reported = writes_reported
+        # The time base of the next step: the last reported write, or the guard's last step. None: one whole tick.
+        self._last_step_ns: int | None = None
         self.safety_state = "FROZEN_LOST"
         self._estopped = False
+
+    def wrote(self, command_25: np.ndarray, now_ns: int) -> None:
+        """A write of ``command_25`` reached the actuator at ``now_ns``: the next step starts from it, then.
+
+        Hold, frozen and ramp writes count too. A write that failed, or did not happen, is not reported."""
+        if self._writes_reported:
+            self._last_command = np.clip(np.asarray(command_25, dtype=np.float32), _JOINT_MIN, _JOINT_MAX)
+            self._last_step_ns = now_ns
 
     def estop(self) -> None:
         self._estopped = True
@@ -126,24 +155,75 @@ class SafetyGuard:
             if wrists.shape != (2, 6) or not np.isfinite(wrists).all():
                 return self._result("FROZEN_LOST", "invalid_wrist_pose")
             if not self.wrists_in_workspace(wrists[:, :3]):
+                self._catching_up = [True] * len(_ARMS)
                 return self._result("CLAMPED", "workspace")
 
         bounded = np.clip(target, _JOINT_MIN, _JOINT_MAX)
-        self._ramp_tick = min(4, self._ramp_tick + 1)
-        max_step = self._max_delta * self._ramp_tick / 4
+        elapsed_ns = (
+            NOMINAL_TICK_NS if self._last_step_ns is None
+            else min(max(now_ns - self._last_step_ns, 0), NOMINAL_TICK_NS)
+        )
+        if not self._writes_reported:
+            self._last_step_ns = now_ns
+        # The soft start after a freeze takes four ticks of time, not four calls (ruling F-t).
+        self._ramp_tick = min(4, self._ramp_tick + elapsed_ns / NOMINAL_TICK_NS)
+        max_step = self._max_delta * self._ramp_tick / 4 * elapsed_ns / NOMINAL_TICK_NS
+        catch_up_step = CATCH_UP_RAD_PER_S * elapsed_ns / 1e9
         delta = bounded - self._last_command
-        applied_delta = np.clip(delta, -max_step, max_step)
+        limit = np.full(delta.shape, max_step)
+        for arm, (_, joints) in enumerate(_ARMS):
+            if self._catching_up[arm]:
+                limit[joints] = min(max_step, catch_up_step)
+        applied_delta = np.clip(delta, -limit, limit)
         candidate = (self._last_command + applied_delta).astype(np.float32)
         # Check the actuator trajectory independently of source-supplied wrist poses.
-        midpoint = (self._last_command + candidate) * 0.5
-        if not all(self.wrists_in_workspace(_wrist_positions(pose)) for pose in (midpoint, candidate)):
-            return self._result("CLAMPED", "workspace")
+        held = self._hold_outward_arms(candidate)
+        for arm, (name, joints) in enumerate(_ARMS):
+            if name in held:
+                self._catching_up[arm] = True
+            elif self._catching_up[arm] and np.array_equal(applied_delta[joints], delta[joints]):
+                self._catching_up[arm] = False  # this step landed on its target: it follows as usual from here
+        if len(held) == len(_ARMS):
+            return self._result("CLAMPED", "workspace")  # nothing moves, as before
         self._last_command = candidate
+        if held:
+            return self._result("CLAMPED", f"workspace:{held[0]}")
         if np.any(bounded != target):
             return self._result("CLAMPED", "joint_limit")
         if np.any(applied_delta != delta):
             return self._result("CLAMPED", "slew_limit")
         return self._result("ACTIVE", "")
+
+    def _hold_outward_arms(self, candidate: np.ndarray) -> list[str]:
+        """Hold back, in ``candidate``, each arm whose step would take its wrist out of the box or further out.
+
+        Each wrist is judged against the box grown to contain where the last command put it: a wrist that is
+        outside may stay or move inward, never further out (as xr_teleop's clutch does with its anchor). The
+        midpoint of the step is checked as well. A wrist depends only on the waist and its own arm, so one
+        wrist never holds back the other arm's step. If a held arm's wrist would still leave its box, the waist
+        step is to blame and is held too; the other arm is then judged again. Returns the held arms' names.
+        """
+        last = self._last_command
+        now = _wrist_positions(last)
+        lower = np.minimum(self._workspace_min, now)
+        upper = np.maximum(self._workspace_max, now)
+
+        def leaves(arm: int) -> bool:
+            for pose in ((last + candidate) * 0.5, candidate):
+                wrist = _wrist_positions(pose)[arm]
+                if np.any(wrist < lower[arm]) or np.any(wrist > upper[arm]):
+                    return True
+            return False
+
+        held: list[int] = []
+        while True:
+            for arm, (_, joints) in enumerate(_ARMS):
+                if arm not in held and leaves(arm):
+                    held.append(arm)
+                    candidate[joints] = last[joints]
+            if candidate[_WAIST] == last[_WAIST] or not any(leaves(arm) for arm in held):
+                return [_ARMS[arm][0] for arm in sorted(held)]
+            candidate[_WAIST] = last[_WAIST]  # then the arms still moving are judged again
 
     def wrists_in_workspace(self, positions: np.ndarray) -> bool:
         return bool(np.all((positions >= self._workspace_min) & (positions <= self._workspace_max)))
