@@ -12,6 +12,7 @@ KEYS = {
     "state", "mode", "mode_id", "mode_reject", "grant_id", "epoch", "claim_id",
     "recover_token", "estop_id", "latch_id", "release_id", "estop_reason", "fault", "recoverable",
     "freeze", "backend", "device_id", "device_age_ms", "boot_id", "limits", "ts_ns",
+    "release_hold", "release_mode", "release_mode_reason", "arms",
 }
 MS = 1_000_000
 
@@ -68,11 +69,12 @@ def test_status_has_all_keys_and_estop_id_key_always_present():
     node, out = make(), Rec()
     node.tick(0, out)
     first = out.statuses()[0]
-    assert set(first) == KEYS and len(KEYS) == 21
+    assert set(first) == KEYS and len(KEYS) == 25
     assert first["estop_id"] is None and first["latch_id"] is None and first["epoch"] == 0
     assert first["claim_id"] is None and first["recover_token"] is None
     assert first["limits"] == {
         "max_delta_rad": 0.08, "fsm_allowlist": [500], "clamp_ticks": 0, "workspace_refusals": 0,
+        "release_stops": 0, "release_refusals": 0, "release_malformed": 0, "release_stale": 0,
     }
     assert first["recoverable"] is False and first["backend"] == "fake"
 

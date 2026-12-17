@@ -1,5 +1,6 @@
 """Canonical G1 23-DOF + Dex1-1 V1 vector and streaming safety limits."""
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from math import isfinite
 
@@ -63,6 +64,7 @@ class GuardResult:
     safety_state: str
     clamped: bool
     reason: str
+    held_arms: tuple[str, ...] = ()  # the arms the workspace box held where they were in this step
 
 
 class SafetyGuard:
@@ -117,11 +119,16 @@ class SafetyGuard:
             self.safety_state = "FROZEN_TIMEOUT" if timed_out else "FROZEN_LOST"
             self._ramp_tick = 0
 
-    def _result(self, state: str, reason: str) -> GuardResult:
+    def clear_catch_up(self, arm: int) -> None:
+        """The caller holds ``arm`` (0 left, 1 right) where it is for good: its next step, whenever it follows
+        again, is an ordinary one, not the rest of a catch-up."""
+        self._catching_up[arm] = False
+
+    def _result(self, state: str, reason: str, held: tuple[str, ...] = ()) -> GuardResult:
         self.safety_state = state
         if state.startswith("FROZEN_"):
             self._ramp_tick = 0
-        return GuardResult(self._last_command.copy(), state, state == "CLAMPED", reason)
+        return GuardResult(self._last_command.copy(), state, state == "CLAMPED", reason, held)
 
     def filter_command(
         self,
@@ -132,7 +139,10 @@ class SafetyGuard:
         now_ns: int,
         frame_ts_ns: int,
         wrist_poses_6d: np.ndarray | None = None,
+        untargeted_arms: Collection[int] = (),
     ) -> GuardResult:
+        """``untargeted_arms``: arms whose target is only their last command again (no new target for them in this
+        call); their catch-up state stays as it is, since they did not land on a target of theirs."""
         if self._last_command is None:
             current = np.asarray(current_25, dtype=np.float32)
             if current.shape != (25,) or not np.isfinite(current).all():
@@ -156,7 +166,7 @@ class SafetyGuard:
                 return self._result("FROZEN_LOST", "invalid_wrist_pose")
             if not self.wrists_in_workspace(wrists[:, :3]):
                 self._catching_up = [True] * len(_ARMS)
-                return self._result("CLAMPED", "workspace")
+                return self._result("CLAMPED", "workspace", tuple(name for name, _ in _ARMS))
 
         bounded = np.clip(target, _JOINT_MIN, _JOINT_MAX)
         elapsed_ns = (
@@ -181,13 +191,15 @@ class SafetyGuard:
         for arm, (name, joints) in enumerate(_ARMS):
             if name in held:
                 self._catching_up[arm] = True
+            elif arm in untargeted_arms:
+                continue
             elif self._catching_up[arm] and np.array_equal(applied_delta[joints], delta[joints]):
                 self._catching_up[arm] = False  # this step landed on its target: it follows as usual from here
         if len(held) == len(_ARMS):
-            return self._result("CLAMPED", "workspace")  # nothing moves, as before
+            return self._result("CLAMPED", "workspace", tuple(held))  # nothing moves, as before
         self._last_command = candidate
         if held:
-            return self._result("CLAMPED", f"workspace:{held[0]}")
+            return self._result("CLAMPED", f"workspace:{held[0]}", tuple(held))
         if np.any(bounded != target):
             return self._result("CLAMPED", "joint_limit")
         if np.any(applied_delta != delta):
