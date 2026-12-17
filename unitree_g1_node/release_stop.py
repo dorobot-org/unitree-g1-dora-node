@@ -137,16 +137,20 @@ class StopRecord:
         arm's command; ``end_reached``: it is the write decided at HELD (``hold`` already stamped the end).
 
         The release's writes are those decided in [T_L, HELD], the HELD write included: the last of them that moved
-        gives ``last_move_*``, and the longest one ``max_return_ns``. The first write after the latch that did not
-        move gives ``first_zero_return_ns``, also when it comes after HELD (after ``end == "target"`` the HELD write
-        itself moved). A write decided before the latch is not this stop's."""
+        gives ``last_move_*``, and the longest one ``max_return_ns``. The first write decided at or after HELD that
+        did not move gives ``first_zero_return_ns``: usually the HELD write, a later one after ``end == "target"``
+        (the HELD write itself moved). A zero-budget write while still STOPPING does not move either, but it is not
+        the zero write that ends the stop (§4.3 rule 5). A write decided before the latch is not this stop's."""
         if decide_ns < self.latch_ns:
             return
         if self.end is None or end_reached:
             self.max_return_ns = max(self.max_return_ns, return_ns - decide_ns)
             if moved:
                 self.last_move_decide_ns, self.last_move_return_ns = decide_ns, return_ns
-        if not moved and self.first_zero_return_ns is None:
+        if (
+            not moved and self.first_zero_return_ns is None
+            and self.held_ns is not None and decide_ns >= self.held_ns
+        ):
             self.first_zero_return_ns = return_ns
 
     def as_status(self, mono_to_utc_ns: int) -> dict:

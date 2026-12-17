@@ -541,6 +541,22 @@ def test_record_write_after_a_target_end_counts_the_held_write_as_moving():
     assert stop.max_return_ns == MS  # the HELD write's 1 ms; the later one is not counted
 
 
+def test_a_zero_budget_write_while_stopping_is_not_the_first_zero_write():
+    """§4.3 rule 5 (R28): a b = 0 write leaves the arm where it was but the arm is still STOPPING; that is not the
+    zero write that ends the stop. The first zero write is the first one decided at or after HELD."""
+    stop = _record()
+    stop.record_write(30 * MS, 75 * MS, moved=True, end_reached=False)  # a 45 ms write
+    stop.record_write(75 * MS, 75 * MS + 100_000, moved=False, end_reached=False)  # b = 0: no step, still stopping
+    stop.record_write(75 * MS, 75 * MS + 200_000, moved=False, end_reached=False)  # the same clock again: b = 0
+    assert stop.first_zero_return_ns is None
+    stop.record_write(90 * MS, 90 * MS + 300_000, moved=True, end_reached=False)
+    stop.end, stop.held_ns = "rest", 110 * MS
+    stop.record_write(110 * MS, 110 * MS + 400_000, moved=False, end_reached=True)  # the HELD write
+    assert stop.first_zero_return_ns == 110 * MS + 400_000
+    assert (stop.last_move_decide_ns, stop.last_move_return_ns, stop.max_return_ns) == (90 * MS, 90 * MS + 300_000,
+                                                                                         45 * MS)
+
+
 def test_stop_record_as_status():
     stop = StopRecord(
         session=S, boot=B, gen=3, arm="right", seq=2, cause="seq", from_state="follow", latch_ns=10 * MS, v0_max=4.0,

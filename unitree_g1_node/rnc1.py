@@ -959,7 +959,10 @@ class Rnc1G1Node:
 
     def _settle_stops(self, release: ReleaseSession, stops: dict, result, now_ns: int) -> None:
         """Before the write: a STOPPING arm the guard changed holds where the guard put it (``workspace`` if the
-        box held it, otherwise ``limit``); an arm whose law ended holds where the law put it."""
+        box held it, otherwise ``limit``); an arm whose law ended holds where the law put it.
+
+        Stricter than §4.3 rule 6 (R29): the rule stops each joint the guard cut and ends with ``limit`` once all
+        have stopped; here the whole arm holds at the guard's output in the step the guard changed any joint."""
         for index, (planned, end) in stops.items():
             written = np.asarray(result.command_25[ARM_JOINTS[index]], dtype=float)
             if ARMS[index] in result.held_arms:

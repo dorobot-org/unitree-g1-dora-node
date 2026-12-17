@@ -962,8 +962,13 @@ def check_writes(rig, latch, *, arm=LEFT, stop=None):
                                                                               moving[-1].return_ns)
     else:
         assert stop["last_move_decide_ns"] is None
+    # §4.3 rule 5 (R28): the first zero write is the first one decided at or after HELD; a b = 0 write while still
+    # STOPPING does not count.
     poses = [pre[-1].pose[arm], *[w.pose[arm] for w in post]]
-    zero = [w for w, a, b in zip(post, poses, poses[1:]) if np.abs(b - a).max() <= EPS]
+    zero = [
+        w for w, a, b in zip(post, poses, poses[1:])
+        if w.decide_ns >= held_ns and np.abs(b - a).max() <= EPS
+    ]
     assert stop["first_zero_return_ns"] == (zero[0].return_ns if zero else None)
     assert any(w.decide_ns == held_ns for w in post) or stop["end"] == "dropout"
     return v0, moving
@@ -1094,7 +1099,11 @@ def test_stop_edges_on_writes():
     tick_at(rig, 0)
     assert states(rig)[0] == "stopping"
     np.testing.assert_array_equal(rig.arm.log[-1].pose, rig.arm.log[-2].pose)
+    assert arms(rig)[0]["stop"]["first_zero_return_ns"] is None  # §4.3 rule 5 (R28): not the stop's zero write
     released_ticks(rig, 8)
+    stop = arms(rig)[0]["stop"]
+    held_write = next(w for w in rig.arm.log if w.decide_ns == stop["held_ns"])
+    assert stop["first_zero_return_ns"] == held_write.return_ns  # the HELD write is the first zero write
     check_writes(rig, latch)
     # the clock went back: HELD at once, where it is
     rig = drive(on_rig(), [0, 0, 0, 0, 4], 2)
@@ -1162,8 +1171,15 @@ def test_slow_write_100ms_after_decide():
 @pytest.mark.parametrize(("delays", "want"), [
     ({1: 101}, {"last_move_decide": 20, "last_move_return": 121, "held": 121, "first_zero_return": 121,
                 "end": "gap", "max_return_ms": 101}),
-    # 45 ms does not cross 60 ms: it decelerates on; the next decides come at once, with no budget (b = 0)
-    ({1: 45}, {"last_move_decide": 80, "last_move_return": 80, "held": 100, "first_zero_return": 65,
+    # 45 ms does not cross 60 ms, so it decelerates on. From the law, with v0 = 4 rad/s, A = 40 rad/s², so
+    # V/A = 100 ms; s = 1 - A·(T_d - T_L)/V, b = min(T_d - max(T_r', T_L), 20 ms), times relative to T_L:
+    #   tick 1: T_d 20, s 0.8, b 20, step 0.064 rad; the write returns at 20 + 45 = 65.
+    #   ticks 2, 3: grid slots 40 and 60 are past, so both decide at 65: b = 65 - 65 = 0, no step, still STOPPING
+    #     (rule 5: not the first zero write). Decide gaps 45 and 0 ms, both <= 60: no `gap`.
+    #   tick 4: T_d 80, s 0.2, b = 80 - 65 = 15, step 0.2·4·0.015 = 0.012 rad: the last move, returned at 80.
+    #   tick 5: T_d 100 = T_L + V/A, s = 0: `rest`, HELD at 100, and that HELD write is the first zero write.
+    #   max_return: tick 1's 45 ms.
+    ({1: 45}, {"last_move_decide": 80, "last_move_return": 80, "held": 100, "first_zero_return": 100,
                "end": "rest", "max_return_ms": 45}),
     # the last moving step is the slow one: decided before T_L + 100 ms, back after it
     ({4: 30}, {"last_move_decide": 80, "last_move_return": 110, "held": 110, "first_zero_return": 110,
