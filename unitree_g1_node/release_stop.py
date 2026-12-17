@@ -1,7 +1,7 @@
 """Stop on Grip release: the per-arm release-stop logic, the session table and the stop law.
 
 Design: stop-on-release r4 with the r4.1 and r4.2 additions, §4.1–§4.3. Pure numpy; it imports neither dora nor the
-node, so the Isaac bridge carries a byte-identical copy (only its header comment differs).
+node, so the Isaac bridge carries a byte-identical copy.
 
 - ``decide_session`` is §4.1's first-frame table: the XR keys (``clutch``, ``release_seq``) and the gate's
   ``forward_gen`` each are absent, valid or malformed, which gives 12 exclusive classes and one outcome each.
@@ -54,8 +54,9 @@ _INT_END = 2**63
 
 
 def _valid_list(value, allowed: Callable[[int], bool]) -> bool:
+    """dora delivers ``ListInt`` as a list; a tuple of the same ints is the same value (strings and bytes never)."""
     return (
-        isinstance(value, list) and len(value) == 2
+        isinstance(value, (list, tuple)) and len(value) == 2
         and all(type(item) is int and allowed(item) for item in value)
     )
 
@@ -74,8 +75,9 @@ def _valid_gen(value) -> bool:
 
 def frame_classes(metadata: Mapping) -> tuple[str, str]:
     """The XR class (X2 both keys valid, X0 both absent, X1 exactly one present and valid, XM any malformed) and the
-    gate class (GP ``forward_gen`` valid, GA absent, GM malformed). Valid: ``clutch`` a length-2 list of 0/1 ints,
-    ``release_seq`` a length-2 list of ints in [0, 2^63), ``forward_gen`` an int in [0, 2^63); bools are not ints."""
+    gate class (GP ``forward_gen`` valid, GA absent, GM malformed). Valid: ``clutch`` a length-2 list (or tuple) of
+    0/1 ints, ``release_seq`` a length-2 list (or tuple) of ints in [0, 2^63), ``forward_gen`` an int in [0, 2^63);
+    bools are not ints."""
     clutch = metadata.get("clutch", _ABSENT)
     seq = metadata.get("release_seq", _ABSENT)
     gen = metadata.get("forward_gen", _ABSENT)
@@ -130,6 +132,23 @@ class StopRecord:
             raise AttributeError(f"StopRecord.{name} is frozen at the latch")
         object.__setattr__(self, name, value)
 
+    def record_write(self, decide_ns: int, return_ns: int, moved: bool, end_reached: bool) -> None:
+        """One write of this arm, decided at ``decide_ns`` and returned at ``return_ns``; ``moved``: it changed the
+        arm's command; ``end_reached``: it is the write decided at HELD (``hold`` already stamped the end).
+
+        The release's writes are those decided in [T_L, HELD], the HELD write included: the last of them that moved
+        gives ``last_move_*``, and the longest one ``max_return_ns``. The first write after the latch that did not
+        move gives ``first_zero_return_ns``, also when it comes after HELD (after ``end == "target"`` the HELD write
+        itself moved). A write decided before the latch is not this stop's."""
+        if decide_ns < self.latch_ns:
+            return
+        if self.end is None or end_reached:
+            self.max_return_ns = max(self.max_return_ns, return_ns - decide_ns)
+            if moved:
+                self.last_move_decide_ns, self.last_move_return_ns = decide_ns, return_ns
+        if not moved and self.first_zero_return_ns is None:
+            self.first_zero_return_ns = return_ns
+
     def as_status(self, mono_to_utc_ns: int) -> dict:
         return {
             "session": self.session,
@@ -182,7 +201,7 @@ class StopLaw:
         since_latch_ns = decide_ns - self.latch_ns
         if DECEL_RAD_S2 * since_latch_ns >= self.v0_max * 1e9:  # s = 0 exactly at T_L + V/A
             return current, "rest"
-        s = 1.0 - DECEL_RAD_S2 * (since_latch_ns / 1e9) / self.v0_max
+        s = max(0.0, 1.0 - DECEL_RAD_S2 * (since_latch_ns / 1e9) / self.v0_max)
         budget_ns = min(max(decide_ns - max(prev_return_ns, self.latch_ns), 0), BUDGET_CAP_NS)
         nxt = current + self._sign * (s * np.abs(self.v0) * self._moving) * (budget_ns / 1e9)
         if last_target is not None:
@@ -201,7 +220,7 @@ class StopLaw:
 class ArmRelease:
     """One arm's state in one session (§4.2): INIT, FOLLOW, STOPPING, HELD or REFUSED, and its key."""
 
-    def __init__(self, arm: Literal["left", "right"], *, session: str = "", boot: str = ""):
+    def __init__(self, arm: Literal["left", "right"], *, session: str, boot: str):
         self.arm = arm
         self.session, self.boot = session, boot
         self.state: str = INIT

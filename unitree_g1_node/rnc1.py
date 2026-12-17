@@ -41,6 +41,13 @@ Every latch, and every change of its ``estop_id`` while latched, gets a new
 driver-minted ``latch_id``, reported in ``robot_status``. A release must name
 both the current ``estop_id`` and the current ``latch_id``, so a release sent
 before a (re-)latch can never clear it, even when the estop id is replayed.
+
+Stop on Grip release (design stop-on-release r4 + r4.1 + r4.2, ``release_stop``): each grant has a release
+session. Phase (i) runs on every frame of the grant on receipt and only ever stops an arm; phase (ii) runs on the
+frame a tick adopted and is the only way back to following. A released arm decelerates under §4.3's law, judged
+by decide times (the tick's start), then holds where it stopped; the other arm follows as before. Each candidate
+command still passes the ``SafetyGuard``: an arm it changes is held there at once (``limit`` or ``workspace``).
+A ``legacy`` session behaves as before this design.
 """
 
 from __future__ import annotations
@@ -58,9 +65,21 @@ from typing import Callable, NamedTuple
 import numpy as np
 import pyarrow as pa
 
+from . import release_stop as _rs
 from ._fsm_reader import FsmSample
 from ._identity import device_identity
 from .g1_23dof_dex1 import JOINT_MAX_25, JOINT_MIN_25, SafetyGuard
+from .release_stop import (
+    ARM_JOINTS,
+    ARMS,
+    FOLLOW,
+    HELD,
+    INIT,
+    REFUSED,
+    STOPPING,
+    Key,
+    ReleaseSession,
+)
 
 logger = logging.getLogger("unitree_g1_node.rnc1")
 
@@ -92,6 +111,11 @@ _FAKE_FAIL_WRITES_MAX = 1_000_000_000
 # Never recoverable, like an init fault: the device under the driver is not the one it froze.
 _DEVICE_CHANGED = "device_changed"
 _VOLATILE_KEYS = frozenset({"ts_ns", "device_age_ms"})
+# Counters ride along with the next status; they never force one.
+_COUNTERS = ("clamp_ticks", "workspace_refusals", "release_stops", "release_refusals", "release_malformed",
+             "release_stale")
+# A STOPPING arm whose written joints differ from the law's by more than this was changed by the guard.
+_GUARD_CHANGED_RAD = 1e-6
 _IGNORED_PORTS = frozenset({"cmd_request", "xr_gesture"})
 _HANDLED_PORTS = frozenset(
     {"tick", "action_joint", "estop", "release", "mode", "revoke", "claim"}
@@ -101,6 +125,9 @@ _HANDLED_PORTS = frozenset(
 class _Action(NamedTuple):
     target: np.ndarray
     capture_ns: int  # capture_monotonic_ns: actions age from capture, not receipt
+    # In an `on` release session, the frame's clutch and per-arm keys, kept for phase (ii) (§4.2 step 7).
+    clutch: tuple[int, int] | None = None
+    key: tuple[Key, Key] | None = None
 
 
 class _RecentIds:
@@ -149,6 +176,18 @@ def _mode_fields_valid(message: dict) -> bool:
         and isinstance(message.get("boot_id"), str)
         and _is_int(message.get("issued_ns"))
     )
+
+
+def _without_clock_offset(view: dict) -> dict:
+    """``view`` without the stops' ``mono_to_utc_ns``, which moves with every reading of the two clocks."""
+    arms = view.get("arms")
+    if not arms:
+        return view
+    return {**view, "arms": [
+        {**arm, "stop": None if arm["stop"] is None else {
+            k: v for k, v in arm["stop"].items() if k != "mono_to_utc_ns"
+        }} for arm in arms
+    ]}
 
 
 def _action_valid(metadata: dict, value) -> bool:
@@ -233,6 +272,20 @@ class Rnc1G1Node:
         self._ramp_ns = 0
         # When the last write reached the backend (hold, frozen and ramp writes included); None before the first.
         self._last_write_ns: int | None = None
+        # The last write's decide time (its event's clock at the start), command and budget, and the command
+        # written before it: the stop law's T_d' and v0 (§4.3). Cleared when the overlay is let go.
+        self._last_decide_ns: int | None = None
+        self._written: np.ndarray | None = None
+        self._prev_written: np.ndarray | None = None
+        self._last_budget_ns = 0
+
+        # The current grant's release session (None without a grant), each arm's last followed target, the stops
+        # counted by grants already dropped, and the arms of a dropped grant whose stop is still to be published.
+        self._release: ReleaseSession | None = None
+        self._arm_targets: list[np.ndarray | None] = [None, None]
+        self._release_counts = {"stops": 0, "refusals": 0, "malformed": 0, "stale": 0}
+        self._dropped_arms: list[dict] | None = None
+        self._send_output = None
 
         self._device_id: str | None = None
         self._device_seen_ns: int | None = None
@@ -276,7 +329,7 @@ class Rnc1G1Node:
             None if self._device_seen_ns is None
             else max(0, (self._now_ns - self._device_seen_ns) // 1_000_000)
         )
-        return {
+        status = {
             "state": self.state,
             "mode": self._mode,
             "mode_id": self._mode_id,
@@ -304,20 +357,57 @@ class Rnc1G1Node:
             },
             "ts_ns": self._utc(),
         }
+        if _rs.RELEASE_STOP_ADVERTISED:
+            status.update(self._release_fields())
+            release = self._release
+            for name, total in self._release_counts.items():
+                status["limits"][f"release_{name}"] = total + (0 if release is None else getattr(release, name))
+        return status
+
+    def _release_fields(self) -> dict:
+        """§4.1/§4.2: the capability, the grant's session and its two arms. Without a grant the mode is null and
+        the arms are those of a grant dropped while an arm was stopping, until that status went out once."""
+        release = self._release
+        if release is None:
+            return {
+                "release_hold": dict(_rs.CAPABILITY), "release_mode": None, "release_mode_reason": None,
+                "arms": self._dropped_arms,
+            }
+        return {
+            "release_hold": dict(_rs.CAPABILITY), "release_mode": release.mode,
+            "release_mode_reason": release.reason, "arms": self._arms_view(release),
+        }
+
+    def _arms_view(self, release: ReleaseSession) -> list[dict]:
+        mono_to_utc_ns = self._utc() - self._clock()
+        return [
+            {
+                "state": arm.state, "gen": arm.key[0], "release_seq": arm.key[1],
+                "held": None if arm.held is None else [float(value) for value in arm.held],
+                "stop": None if arm.stop is None else arm.stop.as_status(mono_to_utc_ns),
+            }
+            for arm in release.arms
+        ]
+
+    def _release_key(self) -> str | None:
+        """What of the release fields forces a status: everything but the clock offset and the counters."""
+        if not _rs.RELEASE_STOP_ADVERTISED:
+            return None
+        return json.dumps(_without_clock_offset(self._release_fields()), sort_keys=True)
 
     def _publish_status(self, send_output, now_ns: int, *, force: bool = False) -> None:
         status = self.status()
-        key_view = {k: v for k, v in status.items() if k not in _VOLATILE_KEYS}
+        key_view = _without_clock_offset({k: v for k, v in status.items() if k not in _VOLATILE_KEYS})
         # The counters ride along with the next status; they never force one.
-        key_view["limits"] = {
-            k: v for k, v in status["limits"].items() if k not in ("clamp_ticks", "workspace_refusals")
-        }
+        key_view["limits"] = {k: v for k, v in status["limits"].items() if k not in _COUNTERS}
         key = json.dumps(key_view, sort_keys=True)
         due = self._next_status_ns is None or now_ns >= self._next_status_ns
-        if not (force or due or key != self._last_status_key):
+        # A stop dropped with its grant is published once (R5), even if nothing else changed.
+        if not (force or due or key != self._last_status_key or self._dropped_arms is not None):
             return
         self._last_status_key = key
         self._next_status_ns = now_ns + _STATUS_INTERVAL_NS
+        self._dropped_arms = None
         send_output("robot_status", pa.array([json.dumps(status)]), None)
 
     # -- events -----------------------------------------------------------
@@ -333,9 +423,14 @@ class Rnc1G1Node:
             self.tick(now_ns, send_output)
             return
         self._now_ns = now_ns
+        self._send_output = send_output
         if port == "action_joint":
-            # Accepted actions are applied, and their status published, on the next tick.
+            # Accepted actions are applied, and their status published, on the next tick. A frame that changed
+            # the release session or an arm (a latch on receipt) is published at once (§4.2).
+            before = self._release_key()
             self._on_action(event, now_ns)
+            if self._release_key() != before:
+                self._publish_status(send_output, now_ns)
             return
         message = _json_object(event)
         resend = False
@@ -353,6 +448,7 @@ class Rnc1G1Node:
 
     def tick(self, now_ns: int, send_output) -> None:
         self._now_ns = now_ns
+        self._send_output = send_output
         self._read_identity(now_ns)
         self._watch_motion_mode(now_ns)  # before anything is written in this tick
         telemetry = self._read_telemetry()
@@ -367,7 +463,22 @@ class Rnc1G1Node:
         self._epoch += 1
 
     def _drop_grant(self) -> None:
-        """Stop following the current grant. The caller accounts for the epoch."""
+        """Stop following the current grant. The caller accounts for the epoch.
+
+        Its release session goes with it: a stop still decelerating ends ``dropped``, and the arms are published
+        once more before anything replaces them (R5); the arm holds where the last write left it."""
+        release, self._release = self._release, None
+        self._arm_targets = [None, None]
+        if release is not None:
+            for name in self._release_counts:
+                self._release_counts[name] += getattr(release, name)
+            dropped = False
+            for arm in release.arms:
+                if arm.state == STOPPING and arm.stop is not None and arm.stop.end is None:
+                    arm.stop.end = "dropped"
+                    dropped = True
+            if dropped:
+                self._dropped_arms = self._arms_view(release)
         self._grant_id = None
         self._guard = None
         self._pending = None
@@ -398,6 +509,11 @@ class Rnc1G1Node:
         self._end_recovery_window()
         if self._controller is not None:
             self._controller.abandon()
+            self._forget_writes()
+
+    def _forget_writes(self) -> None:
+        """The overlay was let go: a later first write is no step from the last one (no v0 from it)."""
+        self._written = self._prev_written = None
 
     def _mint_latch_id(self) -> None:
         """A new latch, or a new id for it: nothing sent before now can name it. No epoch change."""
@@ -616,7 +732,11 @@ class Rnc1G1Node:
         # Re-granting while already in arm_sdk keeps the current weight.
         self._bump_epoch()
         self._drop_grant()
+        if self._dropped_arms is not None and self._send_output is not None:
+            # The dropped stop goes out before the new session replaces it (R5).
+            self._publish_status(self._send_output, now_ns, force=True)
         self._grant_id = self._mode_id = request_id
+        self._release = ReleaseSession(request_id, self._boot_id)
         self._guard = SafetyGuard(
             max_delta_rad_per_tick=self._max_delta_rad,
             watchdog_timeout_ms=_ACTION_MAX_AGE_NS // _MS,
@@ -715,6 +835,7 @@ class Rnc1G1Node:
         self._mode = None
         self._mode_id = self._handback_id
         self._handback_id = None
+        self._forget_writes()
         self._bump_epoch()
 
     # -- actions and actuation --------------------------------------------------
@@ -733,6 +854,10 @@ class Rnc1G1Node:
         if not _action_valid(metadata, value):
             logger.debug("dropping malformed action_joint frame")
             return
+        release = self._release
+        # Phase (i) (§4.2 steps 3-6), on every frame of the grant whatever becomes of its target: it only stops.
+        if release is not None and not release.on_frame(metadata, now_ns, self._arm_v0):
+            return  # dropped by the session table, as malformed, or from an older generation: it touches nothing
         if metadata["tracking_state"] != "OK":
             return
         capture_ns = metadata["capture_monotonic_ns"]
@@ -743,7 +868,25 @@ class Rnc1G1Node:
             return
         self._last_capture_ns = capture_ns
         target = value.to_numpy(zero_copy_only=False).astype(np.float32)
-        self._pending = _Action(target, capture_ns)
+        clutch = key = None
+        if release is not None and release.mode == "on":  # phase (ii) uses these, not the metadata (R1)
+            gen = metadata["forward_gen"]
+            clutch = (int(metadata["clutch"][0]), int(metadata["clutch"][1]))
+            key = ((gen, int(metadata["release_seq"][0])), (gen, int(metadata["release_seq"][1])))
+        self._pending = _Action(target, capture_ns, clutch, key)
+
+    def _arm_v0(self, arm: int) -> np.ndarray:
+        """v0 for ``arm`` (0 left, 1 right) at a latch now (§4.3): the step of the last write, this arm's five
+        joints, over that write's budget; 0 if that write returned more than 40 ms before the latch, or if it was
+        no step (the first write after the overlay was taken, or a zero budget). Reads state only."""
+        last, prev, budget_ns = self._written, self._prev_written, self._last_budget_ns
+        if (
+            last is None or prev is None or budget_ns <= 0 or self._last_write_ns is None
+            or self._now_ns - self._last_write_ns > _rs.V0_MAX_AGE_NS
+        ):
+            return np.zeros(5)
+        joints = ARM_JOINTS[arm]
+        return (last[joints] - prev[joints]) / (budget_ns / 1e9)
 
     def _actuate(self, now_ns: int, telemetry) -> None:
         pending, self._pending = self._pending, None
@@ -755,23 +898,127 @@ class Rnc1G1Node:
                 self._finish_handback_if_released()
             elif telemetry is None:
                 # Unlatched dropouts hold the last write (a freeze holds its target)
-                # until the grace runs out.
+                # until the grace runs out. A stopping arm holds there at once (§4.3 rule 7).
+                self._hold_stopping_arms("dropout", now_ns)
                 self._controller.hold_during_dropout(self._ramp_ns)
-            elif (
-                pending is not None and self._may_follow()
-                and now_ns - pending.capture_ns <= _ACTION_MAX_AGE_NS
-            ):
-                self._follow(pending, now_ns, telemetry)
             else:
-                self._controller.tick(self._ramp_ns)
+                adopted = (
+                    pending if pending is not None and self._may_follow()
+                    and now_ns - pending.capture_ns <= _ACTION_MAX_AGE_NS else None
+                )
+                release = self._release_on()
+                if release is not None and adopted is not None:
+                    release.on_adopted(adopted.clutch, adopted.key, adopted.target)  # phase (ii), §4.2 step 8
+                stops = self._plan_stops(release, now_ns, telemetry)
+                if adopted is not None:
+                    self._follow(adopted, now_ns, telemetry, release, stops)
+                elif stops:
+                    self._step_stops(now_ns, telemetry, release, stops)
+                else:
+                    self._controller.tick(self._ramp_ns)
         except Exception:  # noqa: BLE001
             # Never resent: a reconnect must not chase an old target.
             logger.exception("arm write failed")
             self._enter_fault("write_failed")
 
-    def _follow(self, action: _Action, now_ns: int, telemetry) -> None:
+    def _release_on(self) -> ReleaseSession | None:
+        """The grant's release session if it is `on`; a `legacy` or `pending` one changes nothing."""
+        release = self._release
+        return release if release is not None and release.mode == "on" else None
+
+    def _plan_stops(self, release: ReleaseSession | None, now_ns: int, telemetry) -> dict[int, tuple]:
+        """§4.3 for each STOPPING arm, once per tick: its next five joint commands from the command held now (before
+        the first write, the measured pose the guard starts from), and the law's end or None. Decided at ``now_ns``,
+        the tick's start, before anything is written."""
+        if release is None:
+            return {}
+        current = self._controller.guard_reference(telemetry.joints)
+        stops = {}
+        for index, arm in enumerate(release.arms):
+            if arm.state != STOPPING:
+                continue
+            joints = ARM_JOINTS[index]
+            # Before any write there is no step to take (v0 = 0 ends the stop first); the latch stands in.
+            prev_decide = arm.law.latch_ns if self._last_decide_ns is None else self._last_decide_ns
+            prev_return = arm.law.latch_ns if self._last_write_ns is None else self._last_write_ns
+            here = np.asarray(current[joints], dtype=float)
+            stops[index] = arm.law.step(now_ns, prev_decide, prev_return, here, self._arm_targets[index])
+        return stops
+
+    def _compose(self, target: np.ndarray, frame_target: np.ndarray, release: ReleaseSession, stops: dict) -> None:
+        """§4.2 step 9: INIT and FOLLOW arms take the adopted target, a STOPPING arm the law's step, a HELD or
+        REFUSED arm its held position."""
+        for index, arm in enumerate(release.arms):
+            joints = ARM_JOINTS[index]
+            if arm.state in (INIT, FOLLOW):
+                self._arm_targets[index] = np.asarray(frame_target[joints], dtype=float)
+            elif index in stops:
+                target[joints] = stops[index][0]
+            else:
+                target[joints] = arm.held
+
+    def _settle_stops(self, release: ReleaseSession, stops: dict, result, now_ns: int) -> None:
+        """Before the write: a STOPPING arm the guard changed holds where the guard put it (``workspace`` if the
+        box held it, otherwise ``limit``); an arm whose law ended holds where the law put it."""
+        for index, (planned, end) in stops.items():
+            written = np.asarray(result.command_25[ARM_JOINTS[index]], dtype=float)
+            if ARMS[index] in result.held_arms:
+                end = "workspace"
+            elif np.any(np.abs(written - planned) > _GUARD_CHANGED_RAD):
+                end = "limit"
+            if end is not None:
+                self._hold_arm(release, index, written, end, now_ns)
+
+    def _hold_arm(self, release: ReleaseSession, index: int, at, end: str, now_ns: int) -> None:
+        release.arms[index].hold(at, end, now_ns)
+        if self._guard is not None:
+            self._guard.clear_catch_up(index)  # §4.5: a held arm is no longer catching up
+
+    def _hold_stopping_arms(self, end: str, now_ns: int) -> None:
+        """Every STOPPING arm holds the command written last, at once (a dropout's hold write is zero motion)."""
+        release = self._release_on()
+        current = None if self._controller is None else self._controller.guard_reference(None)
+        if release is None or current is None:
+            return  # nothing was ever written: the next tick with telemetry ends the stop (v0 = 0)
+        for index, arm in enumerate(release.arms):
+            if arm.state == STOPPING:
+                self._hold_arm(release, index, np.asarray(current[ARM_JOINTS[index]], dtype=float), end, now_ns)
+
+    def _step_stops(self, now_ns: int, telemetry, release: ReleaseSession, stops: dict) -> None:
+        """A tick without an adopted action: the other joints repeat the last command, each STOPPING arm still
+        takes its step (§4.2, every tick), through the guard. Nothing is started before the first write."""
+        controller = self._controller
+        if not controller.holding:
+            for index, (planned, end) in stops.items():
+                if end is not None:
+                    self._hold_arm(release, index, planned, end, now_ns)
+            controller.tick(self._ramp_ns)
+            return
+        current = controller.guard_reference(None)
+        candidate = np.array(current, dtype=np.float32, copy=True)
+        for index, (planned, _) in stops.items():
+            candidate[ARM_JOINTS[index]] = planned
+        result = self._guard.filter_command(
+            candidate, controller.guard_reference(telemetry.joints), tracking_state="OK", now_ns=now_ns,
+            frame_ts_ns=now_ns, untargeted_arms=[index for index in range(len(ARMS)) if index not in stops],
+        )
+        if result.reason.startswith("workspace"):
+            self._workspace_refused(result.reason, now_ns)
+        self._settle_stops(release, stops, result, now_ns)
+        if result.safety_state not in ("ACTIVE", "CLAMPED") or np.array_equal(result.command_25, current):
+            controller.tick(self._ramp_ns)  # nothing moves: the last command again, as on any other tick
+        elif controller.frozen:
+            controller.resume(result.command_25, self._ramp_ns)
+            self._freeze = None
+            controller.tick(self._ramp_ns)
+        else:
+            controller.apply(result.command_25, self._ramp_ns)  # the ramp clock stays: the weight does not change
+
+    def _follow(self, action: _Action, now_ns: int, telemetry, release=None, stops=None) -> None:
         target = action.target.copy()
         target[:12] = telemetry.joints[:12]  # legs always track the measured pose
+        if release is not None:
+            self._compose(target, action.target, release, stops)
         result = self._guard.filter_command(
             target, self._controller.guard_reference(telemetry.joints),
             # A capture up to 50 ms ahead (allowed on receipt) counts as age 0.
@@ -779,6 +1026,8 @@ class Rnc1G1Node:
         )
         if result.reason.startswith("workspace"):
             self._workspace_refused(result.reason, now_ns)
+        if release is not None:
+            self._settle_stops(release, stops, result, now_ns)
         # "workspace" alone: both arms were held, nothing moved. Before the first write that starts nothing.
         applies = result.safety_state in ("ACTIVE", "CLAMPED") and (
             self._controller.holding or result.reason != "workspace"
@@ -806,11 +1055,28 @@ class Rnc1G1Node:
         """The controller's write of ``command`` returned: the time base of the guard and the ramps (ruling F-v).
 
         Stamped with the clock read now, after the write returned, not with the tick's start: time spent inside
-        the tick (the reads, a slow write) is not credited to the next step again (dorobot-review #384)."""
+        the tick (the reads, a slow write) is not credited to the next step again (dorobot-review #384).
+        Its decide time is its event's start; with its budget and the command before it, it gives v0 (§4.3),
+        and each stopping or held arm's stop record its times."""
         written_ns = self._clock()
+        decide_ns = self._now_ns
+        self._last_budget_ns = self._write_budget_ns(decide_ns)  # what this write's step could spend
+        prev, self._written = self._written, np.array(command, dtype=float)
+        self._prev_written = prev
+        self._last_decide_ns = decide_ns
         self._last_write_ns = written_ns
         if self._guard is not None:
             self._guard.wrote(command, written_ns)
+        release = self._release_on()
+        if release is None:
+            return
+        for index, arm in enumerate(release.arms):
+            stop = arm.stop
+            if stop is None or arm.state not in (STOPPING, HELD, REFUSED):
+                continue
+            joints = ARM_JOINTS[index]
+            moved = prev is not None and bool(np.any(self._written[joints] != prev[joints]))
+            stop.record_write(decide_ns, written_ns, moved, end_reached=stop.held_ns == decide_ns)
 
     def _write_budget_ns(self, now_ns: int) -> int:
         """The time the next write may spend: since the last write, capped at one tick (a whole tick before any).

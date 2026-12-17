@@ -133,6 +133,21 @@ MALFORMED = {
 }
 
 
+def test_metadata_lists_may_arrive_as_tuples():
+    """dora gives ``ListInt`` as a list; a tuple is the same value (R25). Strings, bytes and bools never are."""
+    assert frame_classes({"clutch": (1, 0), "release_seq": (0, 3), "forward_gen": 2}) == ("X2", "GP")
+    assert frame_classes({"clutch": [1, 0], "release_seq": (0, 3), "forward_gen": 2}) == ("X2", "GP")
+    for clutch in ("10", b"\x01\x00", (True, False), (1, 0, 0), (1,), (1, 2)):
+        assert frame_classes({"clutch": clutch, "release_seq": (0, 0), "forward_gen": 2})[0] == "XM", clutch
+    for seq in ("00", (0, -1), (0, 2**63), (0.0, 1)):
+        assert frame_classes({"clutch": (0, 0), "release_seq": seq, "forward_gen": 2})[0] == "XM", seq
+    session = ReleaseSession(S, B)
+    assert session.on_frame({"clutch": (1, 1), "release_seq": (0, 0), "forward_gen": 0}, 0, v0_of())
+    assert session.mode == "on"
+    assert session.on_frame({"clutch": (0, 1), "release_seq": (1, 0), "forward_gen": 0}, MS, v0_of(4.0))
+    assert session.arms[0].state == "stopping"
+
+
 def test_session_table_is_exclusive_and_exhaustive():
     seen = {}
     for states in itertools.product(("absent", "valid", "malformed"), repeat=3):
@@ -262,9 +277,6 @@ def test_phase_one_only_stops(start):
                 metadata.pop(rng.choice(sorted(metadata)))
             session.on_frame(metadata, rng.randint(0, 10_000) * MS, v0_of(rng.uniform(-4, 4)))
             assert session.arms[0].state in {start, "stopping", "held"}
-            assert session.arms[0].state != "follow" or start == "follow"
-            if session.arms[0].state == "follow":
-                assert start == "follow"
             assert session.refusals == refusals
             assert session.arms[1].state in {"follow", "stopping", "held"}
 
@@ -495,6 +507,40 @@ def test_hold_stamps_the_stop_once():
     assert left.held.tolist() == [0.2] * 5
 
 
+def _record():
+    return StopRecord(
+        session=S, boot=B, gen=0, arm="left", seq=1, cause="seq", from_state="follow", latch_ns=10 * MS, v0_max=4.0,
+    )
+
+
+def test_record_write_keeps_the_stop_times_by_one_rule():
+    """§4.3: the last moving write, the first zero write after the latch and the longest write among those decided
+    in [T_L, HELD], the HELD write included (R25). Later writes change nothing but a missing first zero write."""
+    stop = _record()
+    stop.record_write(5 * MS, 9 * MS, moved=True, end_reached=False)  # decided before the latch: not this stop's
+    assert (stop.last_move_decide_ns, stop.max_return_ns) == (None, 0)
+    stop.record_write(30 * MS, 130 * MS, moved=True, end_reached=False)  # the reviewer's 100 ms write
+    stop.end, stop.held_ns = "gap", 130 * MS
+    stop.record_write(130 * MS, 130 * MS + 500_000, moved=False, end_reached=True)  # the HELD write
+    stop.record_write(150 * MS, 300 * MS, moved=False, end_reached=False)  # after HELD: not counted
+    stop.record_write(170 * MS, 171 * MS, moved=True, end_reached=False)  # re-engaged later: not this stop's motion
+    assert (stop.last_move_decide_ns, stop.last_move_return_ns) == (30 * MS, 130 * MS)
+    assert stop.first_zero_return_ns == 130 * MS + 500_000
+    assert stop.max_return_ns == 100 * MS and stop.as_status(0)["max_return_ms"] == 100.0
+
+
+def test_record_write_after_a_target_end_counts_the_held_write_as_moving():
+    """``end == "target"``: the HELD write lands on the target, so it moves; the first zero write comes after it."""
+    stop = _record()
+    stop.record_write(20 * MS, 20 * MS + 300_000, moved=True, end_reached=False)
+    stop.end, stop.held_ns = "target", 40 * MS
+    stop.record_write(40 * MS, 41 * MS, moved=True, end_reached=True)
+    assert (stop.last_move_decide_ns, stop.last_move_return_ns, stop.first_zero_return_ns) == (40 * MS, 41 * MS, None)
+    stop.record_write(60 * MS, 60 * MS + 200_000, moved=False, end_reached=False)
+    assert stop.first_zero_return_ns == 60 * MS + 200_000
+    assert stop.max_return_ns == MS  # the HELD write's 1 ms; the later one is not counted
+
+
 def test_stop_record_as_status():
     stop = StopRecord(
         session=S, boot=B, gen=3, arm="right", seq=2, cause="seq", from_state="follow", latch_ns=10 * MS, v0_max=4.0,
@@ -508,6 +554,8 @@ def test_stop_record_as_status():
         "mono_to_utc_ns": 7,
     }
     fresh = ArmRelease("left", session=S, boot=B)
+    with pytest.raises(TypeError):
+        ArmRelease("left")  # only a session builds arms, and it always names itself
     assert (fresh.arm, fresh.state, fresh.refused, fresh.held, fresh.stop, fresh.law) == (
         "left", "init", None, None, None, None
     )
@@ -558,7 +606,8 @@ def run(v0, latencies, stalls, t_latch, last_decide=0.0, last_return=0.0005, tar
             continue
         nxt, end = law.step(td, td_prev, tr_prev, x.copy(), target)
         tr = td + to_ns(latencies[k - 1])
-        out.append((td, tr, np.abs(nxt - x)))
+        budget = min(max(td - max(tr_prev, latch), 0), to_ns(CAP))  # §4.3 rule 5, computed here, not by the law
+        out.append((td, tr, np.abs(nxt - x), budget))
         x = nxt
         td_prev, tr_prev = td, tr
         if end is not None:
@@ -568,7 +617,8 @@ def run(v0, latencies, stalls, t_latch, last_decide=0.0, last_return=0.0005, tar
 
 def check(v0, x, out, end, latch):
     """G1–G4 by decide times: displacement bound, no moving decide at or after T_L + V/A, nothing moves after a
-    gap > 60 ms or after HELD, planned rate non-increasing, actual rate between returns <= this and last plan."""
+    gap > 60 ms or after HELD, the law's own rate (each step over its budget) non-increasing and at most |v0|, the
+    actual rate between returns <= this and last plan."""
     v0 = np.abs(np.asarray(v0, float))
     V = v0.max()
     bad = set()
@@ -577,12 +627,18 @@ def check(v0, x, out, end, latch):
     if np.any(np.abs(x) > v0 * V / (2 * A) + 1e-12):
         bad.add("disp")
     prev_planned, tr_prev, td_prev = v0, None, None
+    prev_rate = v0
     last_move = None
-    for td, tr, step in out:
+    for td, tr, step, budget in out:
         s = 0.0 if V == 0 else max(0.0, 1 - A * (td - latch) / NS / V)
         planned = s * v0
-        if np.any(planned > prev_planned + 1e-12):
-            bad.add("planned_up")
+        if budget > 0:
+            rate = step / (budget / NS)  # the rate the law itself planned for this step
+            if np.any(rate > prev_rate + 1e-9) or np.any(rate > v0 + 1e-9):
+                bad.add("planned_up")
+            prev_rate = rate
+        elif step.max() > 0:
+            bad.add("planned_up")  # no budget, no motion
         moved = step.max() > 1e-12
         if moved:
             last_move = td
@@ -595,7 +651,7 @@ def check(v0, x, out, end, latch):
         prev_planned, tr_prev, td_prev = planned, tr, td
     if last_move is not None and V and (last_move - latch) / NS >= V / A - 1e-12:
         bad.add("decide_late")
-    if out and end is not None and out[-1][2].max() > 1e-12 and end not in ("target",):
+    if out and end is not None and out[-1][2].max() > 1e-12 and end != "target":
         bad.add("move_on_held")
     return bad
 
@@ -606,7 +662,6 @@ def check(v0, x, out, end, latch):
 def test_stop_law_g1_to_g4(name, latency, rhythm):
     rng = random.Random(f"m5-{name}-{latency}-{rhythm}")
     v = VECS[name]
-    V = max(abs(t) for t in v)
     ends = {}
     for _ in range(500):
         t_latch = rng.uniform(0.0006, 0.02)
@@ -614,9 +669,6 @@ def test_stop_law_g1_to_g4(name, latency, rhythm):
                                  t_latch)
         assert not check(v, x, out, end, latch), (check(v, x, out, end, latch), out)
         ends[end] = ends.get(end, 0) + 1
-        moving = [td for td, _, step in out if step.max() > 1e-12]
-        if moving:
-            assert (moving[-1] - latch) / NS < V / A
     assert set(ends) <= {"rest", "gap"}
     if rhythm == "none" and latency == "fast":
         assert ends == {"rest": 500}
