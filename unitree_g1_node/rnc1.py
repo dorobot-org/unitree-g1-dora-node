@@ -463,9 +463,11 @@ class Rnc1G1Node:
         """Stop following the current grant. The caller accounts for the epoch.
 
         Its release session goes with it: a stop still decelerating ends ``dropped``, and the arms are published
-        once more before anything replaces them (R5); the arm holds where the last write left it."""
+        once more before anything replaces them (R5); the arm holds where the last write left it. So do the last
+        writes' steps: a later grant's latch never takes its v0 from this grant's motion."""
         release, self._release = self._release, None
         self._arm_targets = [None, None]
+        self._forget_writes()
         if release is not None:
             for name in self._release_counts:
                 self._release_counts[name] += getattr(release, name)
@@ -1062,7 +1064,9 @@ class Rnc1G1Node:
         decide_ns = self._now_ns
         self._last_budget_ns = self._write_budget_ns(decide_ns)  # what this write's step could spend
         prev, self._written = self._written, np.array(command, dtype=float)
-        self._prev_written = prev
+        # A frozen write holds the pose measured at the stop: its step from the last command was never commanded,
+        # so it is no v0 for a later latch (the next write steps from it).
+        self._prev_written = None if self._controller.frozen else prev
         self._last_decide_ns = decide_ns
         self._last_write_ns = written_ns
         if self._guard is not None:

@@ -1338,6 +1338,52 @@ def test_estop_during_stopping_then_regrant_starts_init_without_jump():
         assert np.abs(after.pose[13:23] - before.pose[13:23]).max() <= 0.08 + EPS
 
 
+def _first_frame_released_before_any_tick(rig, at_grant):
+    """The new grant's first frame carries a larger release_seq for the left arm (Review Focus 3) and arrives before
+    any tick: the INIT arm latches with the v0 of the writes before the grant, if those were kept. Then 8 ticks."""
+    index = len(rig.arm.log)
+    frame(rig, clutch=(0, 1), seq=(1, 0), gen=1)
+    assert states(rig)[0] == "stopping"
+    assert arms(rig)[0]["stop"]["v0_max"] == 0.0  # no step of the previous grant
+    for _ in range(8):
+        rig.clock.advance(TICK_MS)
+        frame(rig, clutch=(0, 1), seq=(1, 0), gen=1)
+        tick_at(rig)
+    assert states(rig)[0] == "held" and arms(rig)[0]["stop"]["end"] == "v0"
+    assert_left_at(writes_after(rig, index), at_grant[LEFT])
+
+
+def test_regrant_while_following_starts_without_the_previous_grants_v0():
+    rig = drive(on_rig(), [0, 0, 0, 0, 4], 2)
+    at_grant = here(rig)
+    rig.clock.advance(5)
+    rig.grant("g-2")  # within 40 ms of the last moving write, no tick in between
+    _first_frame_released_before_any_tick(rig, at_grant)
+
+
+def test_revoke_then_grant_starts_without_the_previous_grants_v0():
+    rig = drive(on_rig(), [0, 0, 0, 0, 4], 2)
+    at_grant = here(rig)
+    rig.clock.advance(3)
+    rig.send("revoke", {"id": "rv-1", "grant_id": "g-1"})
+    rig.grant("g-2")
+    _first_frame_released_before_any_tick(rig, at_grant)
+
+
+def test_estop_then_grant_starts_without_the_freeze_writes_step():
+    """The freeze write steps from the last command to the pose measured at the stop (here 0.05 rad behind it):
+    that is no commanded motion, and no later latch takes a v0 from it."""
+    rig = drive(on_rig(), [0, 0, 0, 0, 4], 2)
+    rig.arm.pose[17] -= 0.05  # the measured wrist lags the command
+    frozen = rig.arm.pose.copy()
+    rig.clock.advance(3)
+    rig.send("estop", {"id": "e-1", "reason": "op"})
+    np.testing.assert_array_equal(rig.arm.log[-1].pose[LEFT], frozen[LEFT].astype(float))  # the freeze write
+    rig.send("release", {"id": "r-1", "estop_id": "e-1", "latch_id": rig.status["latch_id"]})
+    rig.grant("g-2")
+    _first_frame_released_before_any_tick(rig, frozen)
+
+
 def test_first_frame_with_nonzero_seq_stops_init_arm_without_motion():
     rig = granted()
     granted_at = rig.arm.pose.copy()
