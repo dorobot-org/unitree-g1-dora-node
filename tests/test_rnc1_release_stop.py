@@ -486,6 +486,28 @@ def test_out_of_order_near_frame_not_adopted():
     _assert_no_motion(rig, index, held)
 
 
+@pytest.mark.parametrize("tracking", ["DEGRADED", "LOST"])
+def test_release_frame_with_tracking_not_ok_latches_on_receipt(tracking):
+    """§4.2 phase (i) runs before the tracking check: xr's tracking_lost auto-release reaches the driver on exactly
+    such frames. The latch is the frame's receipt; the arm stops by the law from there and is never re-engaged."""
+    rig = drive(on_rig(), [0, 0, 0, 0, 4], 2)
+    start = here(rig)
+    rig.clock.advance(7)
+    rig.latched_at = len(rig.arm.log)
+    latch = rig.clock()
+    frame(rig, clutch=(0, 1), seq=(1, 0), tracking=tracking)
+    assert states(rig)[0] == "stopping"  # on receipt, before any tick
+    stop = arms(rig)[0]["stop"]
+    assert (stop["latch_ns"], stop["cause"], stop["v0_max"]) == (latch, "seq", pytest.approx(4.0, rel=1e-5))
+    for _ in range(8):
+        rig.clock.advance(TICK_MS)
+        frame(rig, clutch=(0, 1), seq=(1, 0), tracking=tracking)
+        tick_at(rig)
+    assert states(rig)[0] == "held"
+    assert np.abs(here(rig)[LEFT] - start[LEFT]).max() <= 4.0 * 4.0 / (2 * A) + EPS
+    check_writes(rig, latch)
+
+
 def test_tracking_not_ok_near_frame_keeps_held():
     rig, held = held_rig()
     index = len(rig.arm.log)
@@ -495,6 +517,24 @@ def test_tracking_not_ok_near_frame_keeps_held():
         frame(rig, clutch=(1, 1), seq=(1, 0), target=near, tracking=tracking)
         rig.tick()
         assert states(rig)[0] == "held"
+    _assert_no_motion(rig, index, held)
+
+
+@pytest.mark.parametrize("offset", [0.05, 0.5], ids=["near", "far"])
+def test_frame_fresh_on_receipt_but_aged_at_the_tick_is_not_adopted(offset):
+    """§4.2 step 8: phase (ii) runs only on the frame the tick adopted. A press frame fresh on receipt that is
+    more than 100 ms old when the next tick comes is never adopted: near, it does not re-engage (no FOLLOW); far,
+    it does not refuse (no REFUSED). The held arm's writes stay at ``held``."""
+    rig, held = held_rig()
+    target = here(rig)
+    target[17] += offset
+    rig.clock.advance(TICK_MS)
+    frame(rig, clutch=(1, 1), seq=(1, 0), target=target)  # fresh on receipt: it waits in _pending
+    index = len(rig.arm.log)
+    tick_at(rig, 101)  # the tick comes 101 ms after its capture: too old to adopt
+    assert states(rig)[0] == "held"
+    tick_at(rig, TICK_MS)
+    assert states(rig)[0] == "held" and rig.status["limits"]["release_refusals"] == 0
     _assert_no_motion(rig, index, held)
 
 
@@ -793,7 +833,7 @@ def test_status_release_fields():
     assert stop["latch_ns"] == latch and stop["v0_max"] == pytest.approx(4.0, rel=1e-5)
     assert abs(stop["mono_to_utc_ns"] - (status["ts_ns"] - rig.clock())) < 10**9
     assert status_counts(rig)["stops"] == 1
-    # the counters and the clock offset alone never force a status
+    # the clock offset alone never forces a status (a counter alone: test_a_release_counter_alone_never_forces...)
     sent = len(rig.statuses())
     for _ in range(5):  # 30 ms apart: 150 ms, less than the 200 ms period
         rig.clock.advance(30)
@@ -802,6 +842,33 @@ def test_status_release_fields():
     frame(rig, clutch=(0, 1), seq=(1, 0), gen=1)  # stale, counted
     assert status_counts(rig)["stale"] == 1
     assert len(rig.statuses()) - sent <= 1
+
+
+@pytest.mark.parametrize("counter", ["stale", "malformed"])
+def test_a_release_counter_alone_never_forces_a_status(counter):
+    """Like clamp_ticks: a release counter that changed rides along with the next status that is due; a tick inside
+    the 200 ms period publishes nothing for it."""
+    rig, _ = held_rig(gen=2)
+    for _ in range(20):  # tick until a status goes out: the next 200 ms are its period
+        sent = len(rig.statuses())
+        rig.clock.advance(TICK_MS)
+        frame(rig, clutch=(0, 1), seq=(1, 0), gen=2)
+        tick_at(rig)
+        if len(rig.statuses()) > sent:
+            break
+    else:
+        raise AssertionError("no periodic status")
+    published = rig.statuses()[-1]
+    sent = len(rig.statuses())
+    rig.clock.advance(TICK_MS)
+    if counter == "stale":
+        frame(rig, clutch=(0, 1), seq=(1, 0), gen=1)  # an older generation: dropped and counted
+    else:
+        frame(rig, clutch=(0, 1), seq=(1, 0), gen="2")  # forward_gen malformed in an `on` session: dropped, counted
+    assert len(rig.statuses()) == sent  # the frame touched no arm
+    tick_at(rig)  # 40 ms into the period
+    assert len(rig.statuses()) == sent, "a counter forced a status"
+    assert status_counts(rig)[counter] == published["limits"][f"release_{counter}"] + 1
 
 
 # -- 6. the law, on the writes ---------------------------------------------------------------------------------------
