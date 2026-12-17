@@ -357,11 +357,10 @@ class Rnc1G1Node:
             },
             "ts_ns": self._utc(),
         }
-        if _rs.RELEASE_STOP_ADVERTISED:
-            status.update(self._release_fields())
-            release = self._release
-            for name, total in self._release_counts.items():
-                status["limits"][f"release_{name}"] = total + (0 if release is None else getattr(release, name))
+        status.update(self._release_fields())
+        release = self._release
+        for name, total in self._release_counts.items():
+            status["limits"][f"release_{name}"] = total + (0 if release is None else getattr(release, name))
         return status
 
     def _release_fields(self) -> dict:
@@ -389,10 +388,8 @@ class Rnc1G1Node:
             for arm in release.arms
         ]
 
-    def _release_key(self) -> str | None:
+    def _release_key(self) -> str:
         """What of the release fields forces a status: everything but the clock offset and the counters."""
-        if not _rs.RELEASE_STOP_ADVERTISED:
-            return None
         return json.dumps(_without_clock_offset(self._release_fields()), sort_keys=True)
 
     def _publish_status(self, send_output, now_ns: int, *, force: bool = False) -> None:

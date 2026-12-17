@@ -29,12 +29,6 @@ EPS = 2e-6  # float32 commands
 BASE = arm_pose(-0.4, 0.7, 0.0)  # both wrists well inside the box for every motion below
 
 
-@pytest.fixture(autouse=True)
-def release_stop_enabled(monkeypatch):
-    """The switch is still off in this commit; every case here but the switch's own turns it on."""
-    monkeypatch.setattr(rs, "RELEASE_STOP_ADVERTISED", True)
-
-
 class Write(NamedTuple):
     decide_ns: int
     return_ns: int
@@ -197,7 +191,7 @@ def status_counts(rig):
     return {name: limits[f"release_{name}"] for name in ("stops", "refusals", "malformed", "stale")}
 
 
-# -- the switch ------------------------------------------------------------------------------------------------
+# -- advertised ----------------------------------------------------------------------------------------------------
 
 
 def _released_to_the_target(keys):
@@ -219,16 +213,23 @@ def _released_to_the_target(keys):
     return rig
 
 
-def test_release_stop_not_advertised_while_disabled(monkeypatch):
-    monkeypatch.setattr(rs, "RELEASE_STOP_ADVERTISED", False)
+def test_release_stop_advertised_when_enabled():
+    """§4.1: the capability is always advertised, with no switch left (R23). A grant whose frames carry the keys
+    decides `on` and the released arm stops short of the last target; one whose frames carry none is `legacy` and
+    goes on to it, as before this design."""
+    assert not hasattr(rs, "RELEASE_STOP_ADVERTISED")
     with_keys, without = _released_to_the_target(True), _released_to_the_target(False)
-    for status in (with_keys.status, *with_keys.statuses()):
-        assert not {"release_hold", "release_mode", "release_mode_reason", "arms"} & set(status)
-        assert not any(name.startswith("release_") for name in status["limits"])
-    assert len(with_keys.arm.log) == len(without.arm.log)
-    for a, b in zip(with_keys.arm.log, without.arm.log, strict=True):
-        np.testing.assert_array_equal(a.pose, b.pose)
-    assert with_keys.arm.log[-1].pose[17] == pytest.approx(0.6, abs=1e-6)  # it went on to the last target
+    for rig, mode, reason in ((with_keys, "on", None), (without, "legacy", "no_clutch_keys")):
+        statuses = rig.statuses()
+        assert all(status["release_hold"] == rs.CAPABILITY for status in statuses)
+        assert statuses[0]["release_mode"] is None
+        assert (rig.status["release_mode"], rig.status["release_mode_reason"]) == (mode, reason)
+        assert {f"release_{name}" for name in ("stops", "refusals", "malformed", "stale")} <= set(rig.status["limits"])
+    start = with_keys.arm.log[0].pose[17]
+    assert states(with_keys) == ["held", "follow"] and status_counts(with_keys)["stops"] == 1
+    assert with_keys.arm.log[-1].pose[17] - start < 0.6 - 0.1  # held short of the far target
+    assert states(without) == ["init", "init"] and status_counts(without)["stops"] == 0
+    assert without.arm.log[-1].pose[17] == pytest.approx(start + 0.6, abs=1e-6)  # it went on to the last target
 
 
 # -- 1. a release is never lost ---------------------------------------------------------------------------------

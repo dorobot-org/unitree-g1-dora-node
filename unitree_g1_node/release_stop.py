@@ -36,10 +36,6 @@ CAPABILITY: dict = {
     "gap_ms": GAP_NS // 1_000_000,
     "reengage_rad": REENGAGE_RAD,
 }
-# Ruling P12: while False every session is `legacy` and nothing is advertised. It lives only between the two
-# commits of the driver wiring; the second one turns it on.
-RELEASE_STOP_ADVERTISED: bool = False
-
 # The arm states, as published in ``robot_status.arms[i].state``.
 INIT, FOLLOW, STOPPING, HELD, REFUSED = "init", "follow", "stopping", "held", "refused"
 ARMS = ("left", "right")
@@ -100,7 +96,7 @@ _TABLE: dict[tuple[str, str], tuple[str, str | None]] = {
 
 
 def decide_session(metadata: Mapping) -> tuple[Literal["on", "legacy", "drop"], str | None]:
-    """§4.1's first-frame table, on the metadata alone (not the switch, tracking, age or order)."""
+    """§4.1's first-frame table, on the metadata alone (not tracking, age or order)."""
     return _TABLE.get(frame_classes(metadata), ("drop", "malformed"))
 
 
@@ -314,9 +310,6 @@ class ReleaseSession:
     def on_frame(self, metadata: Mapping, now_ns: int, v0_of: Callable[[int], np.ndarray]) -> bool:
         """Phase (i), §4.2 steps 3–6, on receipt of a frame that passed the session and format checks. Returns
         whether the frame may go on to the adoption checks; a dropped frame touches no arm."""
-        if not RELEASE_STOP_ADVERTISED:
-            self.mode = "legacy"
-            return True
         if self.mode == "pending":
             outcome, reason = decide_session(metadata)
             self.reason = reason

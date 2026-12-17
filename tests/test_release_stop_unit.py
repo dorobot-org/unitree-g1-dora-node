@@ -20,16 +20,9 @@ from unitree_g1_node.release_stop import (
     frame_classes,
 )
 
-SWITCH_AT_IMPORT = rs.RELEASE_STOP_ADVERTISED
 MS = 1_000_000
 S, B = "grant-S", "boot-B"
 LEFT, RIGHT = slice(13, 18), slice(18, 23)
-
-
-@pytest.fixture(autouse=True)
-def enabled(monkeypatch):
-    """The switch is on for every test here; the disabled test turns it off again itself."""
-    monkeypatch.setattr(rs, "RELEASE_STOP_ADVERTISED", True)
 
 
 def md(clutch=(1, 1), seq=(0, 0), gen=0):
@@ -93,10 +86,6 @@ def test_constants_match_the_global_constraints():
     assert rs.V0_MAX_AGE_NS == 40_000_000
     assert rs.BUDGET_CAP_NS == 20_000_000
     assert rs.CAPABILITY == {"version": 1, "decel_rad_s2": 40.0, "gap_ms": 60, "reengage_rad": 0.1}
-
-
-def test_switch_is_off_by_default():
-    assert SWITCH_AT_IMPORT is False  # ruling P12: Task 2's second commit turns it on
 
 
 # --- §4.1 the first-frame table (m7.py) -------------------------------------------------------------------------
@@ -192,18 +181,6 @@ def test_a_dropped_first_frame_keeps_the_session_pending_until_a_valid_one():
     assert session.on_frame(md(gen=4), 0, v0_of())
     assert (session.mode, session.reason, session.gen_max) == ("on", None, 4)
     assert [arm.key for arm in session.arms] == [(4, 0), (4, 0)]
-
-
-def test_disabled_session_is_always_legacy(monkeypatch):
-    monkeypatch.setattr(rs, "RELEASE_STOP_ADVERTISED", False)
-    session = ReleaseSession(S, B)
-    before = [snapshot(arm) for arm in session.arms]
-    assert session.on_frame(md(clutch=(0, 1), seq=(2, 0), gen=3), 0, v0_of(4.0))
-    assert session.mode == "legacy"
-    assert session.on_frame(md(clutch=(0, 0), seq=(5, 5), gen=9), MS, v0_of(4.0))
-    session.on_adopted((1, 1), ((9, 5), (9, 5)), stream(0.3, 0.3))
-    assert [snapshot(arm) for arm in session.arms] == before
-    assert (session.gen_max, session.malformed, session.stale, session.stops, session.refusals) == (None, 0, 0, 0, 0)
 
 
 def test_on_never_downgrades_and_legacy_never_upgrades():
